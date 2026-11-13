@@ -1,25 +1,17 @@
 import argparse
-import json
-import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
 
+from json_files import save_json
+
 
 def get_json(url):
     response = requests.get(url, timeout=30)
     response.raise_for_status()
     return response.json()
-
-
-def save_json(data, path):
-    # Write to a temp file first so an interrupted run never leaves a half-written file
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
 
 
 def download(ids_url, stops_url, out_dir, workers=10):

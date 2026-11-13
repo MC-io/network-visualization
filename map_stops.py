@@ -1,17 +1,22 @@
+import json
+from pathlib import Path
+
 import folium
+from branca.element import MacroElement
+from folium.template import Template
+
+EDITOR_JS = Path(__file__).with_name("map_editor.js")
 
 
-def _add_points(layer, points, color, radius):
-    for lat, lng, tooltip in points:
-        folium.CircleMarker(
-            location=(lat, lng),
-            radius=radius,
-            weight=0,
-            fill=True,
-            fill_color=color,
-            fill_opacity=0.7,
-            tooltip=tooltip,
-        ).add_to(layer)
+class _Script(MacroElement):
+    """Inline JavaScript that runs after the map and its layers are created."""
+
+    _template = Template("{% macro script(this, kwargs) %}{{ this.code }}{% endmacro %}")
+
+    def __init__(self, code):
+        super().__init__()
+        self._name = "Script"
+        self.code = code
 
 
 def draw_map(coordinates, path, blocks=None, coverage_m=200, metro_box=None):
@@ -20,25 +25,29 @@ def draw_map(coordinates, path, blocks=None, coverage_m=200, metro_box=None):
         sum(lng for _, lng in coordinates) / len(coordinates),
     )
     # OSM's tile servers block pages opened via file://, so open the map through
-    # a local server instead: python -m http.server 8000 -> http://localhost:8000/<file>
-    # prefer_canvas draws markers on a canvas instead of as DOM elements, which keeps ~20k points fast
+    # serve_map.py, which also saves the stops added on the map
     m = folium.Map(location=center, zoom_start=12, tiles="OpenStreetMap", prefer_canvas=True)
 
     if metro_box:
         folium.Rectangle(bounds=list(metro_box), color="black", weight=2, fill=False, tooltip="Metro area").add_to(m)
 
-    # Blocks go first so stops are drawn on top of them
+    # The layers start empty; map_editor.js fills them so it can recolor blocks as new stops are added
+    layers = {}
     if blocks:
-        for covered, color, label in [
-            (True, "blue", f"Blocks within {coverage_m:g} m of a stop (blue)"),
-            (False, "orange", f"Blocks farther than {coverage_m:g} m from every stop (orange)"),
-        ]:
-            layer = folium.FeatureGroup(name=label).add_to(m)
-            points = [(b["lat"], b["lng"], f"Block {b['id']}, population {b['population']}") for b in blocks if b["covered"] == covered]
-            _add_points(layer, points, color, radius=2)
-
-    stop_layer = folium.FeatureGroup(name="Stops (red)").add_to(m)
-    _add_points(stop_layer, [(lat, lng, f"{lat}, {lng}") for lat, lng in coordinates], "red", radius=3)
-
+        layers["covered"] = folium.FeatureGroup(name=f"Blocks within {coverage_m:g} m of a stop (blue)").add_to(m)
+        layers["uncovered"] = folium.FeatureGroup(name=f"Blocks farther than {coverage_m:g} m from every stop (orange)").add_to(m)
+    layers["stops"] = folium.FeatureGroup(name="Stops (red)").add_to(m)
+    layers["newStops"] = folium.FeatureGroup(name="New stops (green)").add_to(m)
     folium.LayerControl(collapsed=False).add_to(m)
+
+    config = {
+        "map": m.get_name(),
+        "layers": {key: layer.get_name() for key, layer in layers.items()},
+        "stops": [[lat, lng] for lat, lng in coordinates],
+        # covered here means covered by the official stops
+        "blocks": [[b["lat"], b["lng"], b["population"], b["id"], b["covered"]] for b in blocks or []],
+        "coverageM": coverage_m,
+        "api": "/api/new-stops",
+    }
+    _Script(f"const CONFIG = {json.dumps(config)};\n{EDITOR_JS.read_text(encoding='utf-8')}").add_to(m)
     m.save(path)

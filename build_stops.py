@@ -1,8 +1,9 @@
 import argparse
-import json
 import math
 import sys
 from pathlib import Path
+
+from json_files import load_json
 
 EARTH_RADIUS_M = 6_371_000
 METERS_PER_DEGREE = 2 * math.pi * EARTH_RADIUS_M / 360
@@ -14,11 +15,6 @@ def haversine_m(lat1, lng1, lat2, lng2):
     dlambda = math.radians(lng2 - lng1)
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(a))
-
-
-def load_json(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
 
 
 def load_all_stops(data_dir):
@@ -112,16 +108,30 @@ def cluster_stops(stops, threshold_m=20):
     return [cluster for cluster in clusters if cluster is not None]
 
 
-def mark_coverage(blocks, coordinates, coverage_m=200):
-    """Set block["covered"] to whether any stop is within coverage_m of the block."""
+def block_coverage(blocks, coordinates, coverage_m=200):
+    """Return, for each block, whether any stop is within coverage_m of it."""
     grid = PointGrid(coverage_m)
     for i, (lat, lng) in enumerate(coordinates):
         grid.add(i, lat, lng)
-    for block in blocks:
-        block["covered"] = any(
+    return [
+        any(
             haversine_m(block["lat"], block["lng"], *coordinates[i]) <= coverage_m
             for i in grid.candidates(block["lat"], block["lng"])
         )
+        for block in blocks
+    ]
+
+
+def print_coverage_summary(title, blocks, covered, coverage_m):
+    uncovered = [block for block, is_covered in zip(blocks, covered) if not is_covered]
+    total_population = sum(block["population"] for block in blocks)
+    uncovered_population = sum(block["population"] for block in uncovered)
+    print(f"\n{title} - blocks farther than {coverage_m:g} m from every stop:", file=sys.stderr)
+    print(f"  Blocks:     {len(uncovered):,} of {len(blocks):,} ({len(uncovered) / len(blocks):.1%})", file=sys.stderr)
+    print(
+        f"  Population: {uncovered_population:,} of {total_population:,} ({uncovered_population / total_population:.1%})",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
@@ -139,6 +149,7 @@ if __name__ == "__main__":
         metavar=("NW_LAT", "NW_LNG", "SE_LAT", "SE_LNG"),
         help="Only keep blocks inside this box (northwest and southeast corners)",
     )
+    parser.add_argument("--new-stops", metavar="JSON", help="Stops added on the map with serve_map.py, e.g. new_stops.json, to include in the coverage summary")
     args = parser.parse_args()
 
     stops = load_all_stops(args.data)
@@ -160,16 +171,16 @@ if __name__ == "__main__":
             all_count = len(blocks)
             blocks = blocks_in_box(blocks, *metro_box)
             print(f"Metro box: kept {len(blocks):,} of {all_count:,} blocks", file=sys.stderr)
-        mark_coverage(blocks, coordinates, args.coverage)
-        uncovered = [block for block in blocks if not block["covered"]]
-        total_population = sum(block["population"] for block in blocks)
-        uncovered_population = sum(block["population"] for block in uncovered)
-        print(f"\nBlocks farther than {args.coverage:g} m from every stop:", file=sys.stderr)
-        print(f"  Blocks:     {len(uncovered):,} of {len(blocks):,} ({len(uncovered) / len(blocks):.1%})", file=sys.stderr)
-        print(
-            f"  Population: {uncovered_population:,} of {total_population:,} ({uncovered_population / total_population:.1%})",
-            file=sys.stderr,
-        )
+        # The map uses coverage by official stops only; it adds the new stops itself, live
+        for block, covered in zip(blocks, block_coverage(blocks, coordinates, args.coverage)):
+            block["covered"] = covered
+        print_coverage_summary("Official stops", blocks, [block["covered"] for block in blocks], args.coverage)
+
+        if args.new_stops:
+            new_stops = load_json(args.new_stops) if Path(args.new_stops).exists() else []
+            with_new = coordinates + [(stop["lat"], stop["lng"]) for stop in new_stops]
+            covered = block_coverage(blocks, with_new, args.coverage)
+            print_coverage_summary(f"Official + {len(new_stops)} new stops", blocks, covered, args.coverage)
 
     if args.map:
         from map_stops import draw_map

@@ -19,7 +19,14 @@ class _Script(MacroElement):
         self.code = code
 
 
-def draw_map(coordinates, path, blocks=None, coverage_m=200, metro_box=None):
+def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=None, zone_new_stop_ids=(), summary=None, edges=None):
+    """Draw the official stops (coordinates), the zones, and optionally the blocks and graph.
+
+    zone_new_stop_ids are the ids of the new stops that were part of the zones, so the
+    map can warn when stops added or deleted since then have made the zones out of date.
+    summary holds the build_stops.py figures shown in the map's panel. edges come from
+    graph.build_edges, after graph.graph_summary has set zone["graph"].
+    """
     center = (
         sum(lat for lat, _ in coordinates) / len(coordinates),
         sum(lng for _, lng in coordinates) / len(coordinates),
@@ -36,8 +43,13 @@ def draw_map(coordinates, path, blocks=None, coverage_m=200, metro_box=None):
     if blocks:
         layers["covered"] = folium.FeatureGroup(name=f"Blocks within {coverage_m:g} m of a stop (blue)").add_to(m)
         layers["uncovered"] = folium.FeatureGroup(name=f"Blocks farther than {coverage_m:g} m from every stop (orange)").add_to(m)
+    layers["zoneLinks"] = folium.FeatureGroup(name="Lines from each stop to its zone (purple)").add_to(m)
     layers["stops"] = folium.FeatureGroup(name="Stops (red)").add_to(m)
+    layers["zones"] = folium.FeatureGroup(name="Zones (purple)").add_to(m)
     layers["newStops"] = folium.FeatureGroup(name="New stops (green)").add_to(m)
+    if edges is not None:
+        layers["graphEdges"] = folium.FeatureGroup(name="Graph edges (teal arrows, thicker = more routes)").add_to(m)
+        layers["graphProblems"] = folium.FeatureGroup(name="Graph problem zones (gray: no edges, black: dead end)").add_to(m)
     folium.LayerControl(collapsed=False).add_to(m)
 
     config = {
@@ -46,6 +58,17 @@ def draw_map(coordinates, path, blocks=None, coverage_m=200, metro_box=None):
         "stops": [[lat, lng] for lat, lng in coordinates],
         # covered here means covered by the official stops
         "blocks": [[b["lat"], b["lng"], b["population"], b["id"], b["covered"]] for b in blocks or []],
+        # The last item is the zone's distinct stop locations, official and new
+        "zones": [
+            [z["lat"], z["lng"], z["id"], z.get("population"), round(z["diameter_m"]), list(dict.fromkeys((s["lat"], s["lng"]) for s in z["stops"]))]
+            for z in zones
+        ],
+        # [from zone, to zone, mean distance in meters, number of routes using it]
+        "edges": [[e["from"], e["to"], round(e["distance_m"]), len({use["route"] for use in e["routes"]})] for e in edges or []],
+        "noEdgeZones": [z["id"] for z in zones if z.get("graph") == "no_edges"],
+        "cutOffZones": [z["id"] for z in zones if z.get("graph") == "cut_off"],
+        "zoneNewStopIds": sorted(zone_new_stop_ids),
+        "summary": summary or {},
         "coverageM": coverage_m,
         "api": "/api/new-stops",
     }

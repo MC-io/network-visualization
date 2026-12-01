@@ -1,1 +1,4 @@
 __pycache__/
+# OpenStreetMap street network cache (46 MB), downloaded by build_stops.py
+data/streets_drive.graphml
+*.tmp

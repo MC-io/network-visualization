@@ -6,16 +6,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Thesis scripts for building the node set of a public-transport graph for Arequipa, Peru, to be used for the Transit Network Design Problem (TNDP). Stops come from an HTTP API and are grouped into zones (the graph nodes) so the TNDP stays tractable. Census blocks (manzanas) are checked for coverage (is any stop within N meters?), and their population is assigned to zones as demand. A map lets you add proposed stops by hand and see coverage update live.
 
+There are two sets of outputs:
+- `nodes.json` / `graph.json` describe the **existing** route network (edges only where routes run, in meters).
+- `zones_tndp.json` / `graph_tndp.json` / `routes_existing.json` are the TNDP inputs on the OpenStreetMap street network: where buses *could* run, in bus minutes, with the existing routes as one solution. `docs/street_network.md` documents their method, assumptions and the latest figures; update it when results change.
+
 ## Commands
 
-Python 3.13, plain scripts with no package, build step, linter or test suite. Dependencies: `requests` (download only), `folium`, `numpy` and `scipy`.
+Python 3.13, plain scripts with no package, build step, linter or test suite. Dependencies: `requests` (download only), `folium`, `numpy`, `scipy` and `osmnx` (2.x, for the street network; it brings `networkx`, `geopandas` and `shapely`).
 
 ```
 # 1. Download API responses once (resumable: skips ids already saved)
 python download.py <ids_url> <stops_url> [--out data] [--workers 10]
 
-# 2. Group stops into zones, compute coverage, zone demand and the graph; save nodes, graph and map
-#    (reads only from data/ and new_stops.json, never the API). Takes no options:
+# 2. Group stops into zones, compute coverage, zone demand and the graph; save nodes, graph and map;
+#    with STREETS set, also the TNDP outputs (reads only from data/ and new_stops.json, never the API;
+#    the first run downloads the OSM street network into data/, ~2 min). Takes no options:
 #    settings come from .env next to the script, or from another .env-style file
 python build_stops.py [settings.env]
 
@@ -24,11 +29,12 @@ python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # op
 ```
 
 `build_stops.py` settings live in `.env`, which documents each key.
-- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`.
+- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`.
 - An empty path turns that step off, and relative paths resolve against the `.env` file's folder.
 - Unknown keys or bad values stop the run with an error.
 - The parsing is in `build_stops.load_settings` (with the `SETTINGS` table of parsers and defaults) and `env_file.read_env`, with no python-dotenv dependency.
 - The user currently works with `THRESHOLD=400`, `COVERAGE=400` and `METRO_BOX=-16.281 -71.687 -16.50 -71.45`.
+- `IGNORE_NEW_STOPS` only affects the existing outputs. `CANDIDATE_RULE` picks what the TNDP adds to the official stops: rule-based candidates (`true`) or the hand-placed stops (`false`), never both.
 
 Keep script output ASCII: the Windows console uses cp1252, and printing route names (which contain `→`) raises `UnicodeEncodeError`.
 
@@ -45,20 +51,26 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 - `graph.json` (output of `GRAPH`): `{"max_diameter_m", "weight", "nodes": [{"id", "lat", "lng", "population"}], "edges": [{"from", "to", "distance_m", "routes": [{"route", "from_stop", "to_stop", "distance_m"}]}]}`.
   - Node ids are the zone ids of `nodes.json`.
   - Each `routes` entry is one pass of a route over the edge, with the stops its distance was measured between.
+- `zones_tndp.json` (output of `ZONES_TNDP`): the run's settings plus `zones: [{"id", "kind": "official"|"hand_placed"|"candidate", "lat", "lng", "street": {"node", "edge": [u, v], "fraction"}, "snap_m", "diameter_m", "population", "mean_walk_m", "stops", "block_rows", "candidate"?}]`. `street` holds OSM node ids. Zone ids are their own id space, not those of `nodes.json`.
+- `graph_tndp.json` (output of `GRAPH_TNDP`): settings, `directed: false`, `speed_by_road_type`, `nodes`, `edges: [{"a", "b", "time_min", "street_m", "straight_m", "reinstated"?}]` with `a < b`, and `dropped_edges` (same, plus `reason`).
+- `routes_existing.json` (output of `ROUTES_EXISTING`): settings plus `routes: [{"id", "short_name", "long_name", "agency", "zones", "path", "time_min", "geometry_m", "stops_outside_box", "segments_without_link", "unreachable_segments"}]`. `zones` is the visit order, and `path` is a walk on the graph's edges.
+- `data/streets_drive.graphml` (the `STREETS` cache, 46 MB) is git-ignored. It records the metro box it was downloaded for, and is downloaded again if the box changes.
 - `centorids_blocks.csv` (filename typo is real): `X` = longitude, `Y` = latitude, `T_TOTAL` = population, `MANZANA_ID` = block label.
   - `MANZANA_ID` is **not unique** (188 distinct values across ~24.6k rows), so it's only useful as a display label.
   - `LLAVE_MZS` was meant as the unique key, but Excel mangled most values into scientific notation.
+  - So `blocks.load_blocks` gives each block `"row"`, its 0-based data row, which is the block key in `block_rows`.
 - `new_stops.json` holds the hand-added stops: `[{"id", "lat", "lng", "created"}]`.
 
 ## Architecture
 
-**Pipeline:** `download.py` → `data/` → `build_stops.py` → `stops.html` → `serve_map.py` ↔ `new_stops.json`.
+**Pipeline:** `download.py` → `data/` → `build_stops.py` → `stops.html` → `serve_map.py` ↔ `new_stops.json`. With `STREETS` set, `build_stops.build_tndp` adds `streets.py` + `tndp.py` → `zones_tndp.json`, `graph_tndp.json`, `routes_existing.json`.
 
 **Zones (`build_stops.cluster_zones`)**
 - Complete-linkage hierarchical clustering on the distinct stop locations, cut at `THRESHOLD`.
   - Guarantee: no two stops of a zone are more than `THRESHOLD` apart.
   - Deterministic: locations are sorted first, so input order doesn't matter.
   - Official and new stops are clustered together.
+- The clustering itself is `clustering.complete_linkage_labels` (shared with the candidate nodes), and `clustering.medoid` picks the zone point.
 - To avoid an all-pairs matrix, it clusters each connected group of locations (linked by `<= threshold`) separately. This is exactly equivalent to clustering everything at once, which was verified on the real data.
 - Distances use 3D points on an Earth-sized sphere (`geo.to_xyz`). The chord distance is monotonic in ground distance, so `cKDTree`, `pdist` and complete linkage work directly on it; `chord_m`/`ground_m` convert between them.
 - A zone's point is its **medoid**: the member location with the smallest total distance to the others, so it is always a real stop.
@@ -74,6 +86,20 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 - An edge used by several routes is weighted by the **mean** of their distances (the user's choice), and keeps every route's own distance.
 - New stops are on no route, so zones made only of new stops have no edges.
 - `graph_summary` prints the number of edges, zones with no edges, and the largest strongly connected group. Dead-end zones are mostly the last stop of a route.
+
+**Street network (`streets.py`)**
+- `load_streets` reads the GraphML cache (or downloads with `ox.graph_from_bbox(network_type="drive")`, the metro box plus ~1 km), and builds a `StreetGraph`.
+- Speeds come from `ox.routing.add_edge_speeds` (`maxspeed` or the road type's mean), then every street's time is divided by one factor so total length / total time equals the PMUS bus speed (`BUS_SPEEDS_KMH`).
+- The graph is undirected; `length` and `time` are symmetric scipy CSR matrices (min per node pair).
+- **Points are placed on the nearest street, not the nearest node** (`locate`, from samples every 10 m along each street). Routing methods (`between`, `walk_to_nearest`) insert the points as extra nodes on their street segment (`_with_points`). Nearest-node snapping was tried first and was wrong: simplified-graph nodes can be ~500 m apart along avenues, so links got dropped and zones cut off.
+- Shortest paths use `scipy.sparse.csgraph.dijkstra`, not networkx.
+
+**TNDP (`tndp.py`, driven by `build_stops.build_tndp`)**
+- `candidate_nodes`: blocks not covered by official stops are clustered by complete linkage at the threshold. Groups with more than `MIN_POP` people get a candidate at the population-weighted medoid, placed on its street.
+- The TNDP's stops are official stops inside `METRO_BOX` (copies, so `cluster_zones` can set their own `zone`), plus the hand-placed ones if `CANDIDATE_RULE=false`. `add_candidate_zones` appends one zone per candidate.
+- `assign_blocks`: every block goes to the zone of the stop it can walk to in the shortest distance (multi-source Dijkstra on the drivable streets). Blocks more than `WALK_SNAP_MAX_M` from any street use the straight line instead.
+- `candidate_links`: Delaunay neighbours, weighted by fastest bus time. A link is dropped if its shortest street distance is more than `DETOUR_MAX` × the straight line. Dropped links that join separate groups are then put back, least detour first, and marked `reinstated`.
+- `existing_routes`: zone sequences per route direction. Pairs with no direct link are expanded through the fastest chain of links in `path`.
 
 **Coverage and demand use the real stop positions, never zone points**
 - Moving stops to zone points would wrongly uncover blocks, and the result would depend on the threshold.
@@ -96,12 +122,13 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - the zones as `[lat, lng, id, population, diameterM, memberLocations]`. `map_editor.js` draws a line from each member location to the zone point, and puts the zone id in stop tooltips;
   - with `GRAPH` set: `edges` as `[from, to, meanDistanceM, routeCount]`, plus `noEdgeZones` and `cutOffZones` (from `zone["graph"]`, set by `graph_summary`). They are drawn as straight arrows between zone points (arrowhead mid-edge, shifted right of travel so the two directions separate) and as rings around the problem zones;
   - `zoneNewStopIds`, `coverageM` and the API path;
+  - with `STREETS` set, `tndp` (`zones`, `links`, `dropped` from `map_stops._tndp_config`), drawn as the TNDP layers (all but the candidates start hidden). Blocks then also carry their TNDP zone and walk distance, for their tooltips;
   - `summary`, the build figures from `zone_summary` + `assign_demand` + `graph_summary` (+ `metroBox`), shown at the top of the panel.
 - `CONFIG` is JSON written into the page, followed by the JS file's contents, via the `_Script` `MacroElement`, so it runs after the map objects exist.
 - Because the JS is embedded at build time, edits to `map_editor.js` need a rebuild of `stops.html`.
 - Canvas gotchas:
   - Blocks and official stops must share the map's single canvas (`prefer_canvas=True`). Extra panes or canvas renderers stack on top of each other and swallow clicks and tooltips on the layers below.
-  - Draw order, bottom to top: blocks, graph edges, stop-to-zone lines, stops, zone rings, problem rings. A recoloured block gets moved between layer groups, which re-adds it on top, so it's pushed back with `bringToBack()`.
+  - Draw order, bottom to top: blocks, graph edges, TNDP links, dropped TNDP links, stop-to-zone lines, stops, zone rings, TNDP zone rings, candidate nodes, problem rings. A recoloured block gets moved between layer groups, which re-adds it on top, so it's pushed back with `bringToBack()`.
   - Switching a layer back on in the layer list also draws it on top, so an `overlayadd` handler restores the order (`stackOrder`).
   - New stops are `L.marker` with a `divIcon` (HTML, above the canvas) and `bubblingMouseEvents: false`.
 - Double-click zoom is disabled because map clicks open the "add stop" confirm dialog.

@@ -3,14 +3,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import pdist, squareform
 
+from clustering import complete_linkage_labels, medoid
 from env_file import read_env
-from geo import chord_m, ground_m, to_xyz
+from geo import ground_m, to_xyz
 from json_files import load_json, save_json
 
 
@@ -40,9 +37,6 @@ def cluster_zones(stops, max_diameter_m):
 
     No two stops in a zone are more than max_diameter_m apart, and the result doesn't
     depend on the order of the stops. Stops at the same coordinates always share a zone.
-    Clustering runs separately on each group of stops connected by chains of links
-    <= max_diameter_m, since no zone can span two such groups; this gives the same
-    result as clustering everything at once, without an all-pairs distance matrix.
 
     Sets stop["zone"] on every stop and returns a list of zones:
     {"id", "lat", "lng", "diameter_m", "stops"}, where (lat, lng) is the zone's medoid:
@@ -50,25 +44,7 @@ def cluster_zones(stops, max_diameter_m):
     """
     locations = sorted({(stop["lat"], stop["lng"]) for stop in stops})
     xyz = to_xyz(locations)
-    labels = np.arange(len(locations))  # max_diameter_m == 0: every location is its own zone
-
-    if max_diameter_m > 0:
-        n = len(locations)
-        pairs = cKDTree(xyz).query_pairs(chord_m(max_diameter_m), output_type="ndarray")
-        links = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
-        _, group_of = connected_components(links, directed=False)
-        order = np.argsort(group_of, kind="stable")
-        next_label = 0
-        for members in np.split(order, np.flatnonzero(np.diff(group_of[order])) + 1):
-            if len(members) == 1:
-                sub_labels = np.array([1])
-            else:
-                # Chord distance is a monotonic function of ground distance, so complete
-                # linkage builds the same tree and the cut at chord_m(max) is exact
-                tree = linkage(pdist(xyz[members]), method="complete")
-                sub_labels = fcluster(tree, chord_m(max_diameter_m), criterion="distance")
-            labels[members] = next_label + sub_labels - 1
-            next_label += sub_labels.max()
+    labels = complete_linkage_labels(xyz, max_diameter_m)
 
     location_ids_by_label = {}
     for location_id, label in enumerate(labels):
@@ -78,10 +54,10 @@ def cluster_zones(stops, max_diameter_m):
     zone_of_location = {}
     for label in sorted(location_ids_by_label):
         location_ids = location_ids_by_label[label]
-        distances = ground_m(squareform(pdist(xyz[location_ids])))
-        medoid = locations[location_ids[int(distances.sum(axis=1).argmin())]]
+        center, diameter = medoid(xyz[location_ids])
+        lat, lng = locations[location_ids[center]]
         zone_id = len(zones)
-        zones.append({"id": zone_id, "lat": medoid[0], "lng": medoid[1], "diameter_m": float(distances.max()), "stops": []})
+        zones.append({"id": zone_id, "lat": lat, "lng": lng, "diameter_m": diameter, "stops": []})
         for location_id in location_ids:
             zone_of_location[locations[location_id]] = zone_id
 
@@ -105,6 +81,7 @@ def print_coverage_summary(title, blocks, covered, coverage_m):
     print(f"\n{title} - blocks farther than {coverage_m:g} m from every stop:")
     print(f"  Blocks:     {len(uncovered):,} of {len(blocks):,} ({len(uncovered) / len(blocks):.1%})")
     print(f"  Population: {uncovered_population:,} of {total_population:,} ({uncovered_population / total_population:.1%})")
+    return {"blocks": len(uncovered), "population": uncovered_population}
 
 
 def zone_summary(zones, official, new, max_diameter_m):
@@ -157,6 +134,86 @@ def assign_demand(blocks, stops, zones, coverage_m):
         f"zones with no population: {summary['zonesWithoutPopulation']:,}"
     )
     return summary
+
+
+def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
+    """Street network, candidate nodes, zones owning every block, candidate links and existing routes.
+
+    Prints the reports and saves the TNDP outputs that are set. Returns (summary, zones, links, dropped).
+    """
+    import tndp
+    from blocks import blocks_in_box
+    from streets import load_streets
+
+    streets = load_streets(args.streets, metro_box, args.bus_speed_profile)
+    streets.print_summary()
+    summary = streets.summary()
+
+    candidates, candidate_summary = tndp.candidate_nodes(blocks, streets, max_diameter_m, args.min_pop)
+    summary |= candidate_summary
+
+    # The rule-based candidates against the stops added by hand (even if IGNORE_NEW_STOPS is set)
+    hand_placed = load_new_stops(args.new_stops)
+    compared = {
+        "Official": [],
+        "Rule": tndp.candidate_stops(candidates),
+        "HandPlaced": hand_placed,
+    }
+    labels = {
+        "Official": "official stops only",
+        "Rule": f"official + {len(candidates)} rule-based candidates",
+        "HandPlaced": f"official + {len(hand_placed)} hand-placed stops",
+    }
+    total_population = sum(block["population"] for block in blocks)
+    print(f"\nCoverage compared - population farther than {args.coverage:g} m (straight line) from every stop:")
+    for key, extra in compared.items():
+        distances, _ = nearest_stops(blocks, official + extra)
+        uncovered = distances > args.coverage
+        population = sum(block["population"] for block, out in zip(blocks, uncovered) if out)
+        summary[f"uncovered{key}"] = population
+        summary[f"stops{key}"] = len(extra)
+        print(f"  {labels[key] + ':':48} {population:>7,} ({population / total_population:.1%}) in {uncovered.sum():,} blocks")
+
+    # TNDP nodes: official stops in the box plus either the rule-based candidates or the hand-placed stops
+    extra = [] if args.candidate_rule else new
+    in_box = blocks_in_box(official + extra, *metro_box)
+    tndp_stops = [dict(stop) for stop in in_box]
+    official_in_box = sum(stop["route"] is not None for stop in tndp_stops)
+    print(
+        f"\nTNDP nodes: {official_in_box:,} of {len(official):,} official stops in the metro box + "
+        + (f"{len(candidates):,} rule-based candidates" if args.candidate_rule else f"{len(tndp_stops) - official_in_box:,} hand-placed stops")
+    )
+    zones = cluster_zones(tndp_stops, max_diameter_m)
+    tndp_stops += tndp.add_candidate_zones(zones, candidates if args.candidate_rule else [], streets)
+    summary["tndpOfficialStops"] = official_in_box
+    summary |= tndp.assign_blocks(blocks, tndp_stops, zones, streets, args.coverage)
+
+    links, dropped, components_before = tndp.candidate_links(zones, streets, args.detour_max)
+    summary |= tndp.links_summary(zones, links, dropped, components_before, args.detour_max)
+    routes, route_summary = tndp.existing_routes(official, tndp_stops, args.data, zones, links, dropped)
+    summary |= route_summary
+
+    settings = {
+        "max_diameter_m": max_diameter_m,
+        "coverage_m": args.coverage,
+        "metro_box": [list(corner) for corner in metro_box],
+        "candidate_rule": args.candidate_rule,
+        "min_pop": args.min_pop,
+        "speed_profile": args.bus_speed_profile,
+        "bus_speed_kmh": streets.target_kmh,
+        "speed_factor": round(streets.speed_factor, 4),
+        "detour_max": args.detour_max,
+        "osm_downloaded": streets.downloaded,
+    }
+    for path, save, *data in [
+        (args.zones_tndp, tndp.save_zones, zones),
+        (args.graph_tndp, tndp.save_graph, zones, links, dropped, streets),
+        (args.routes_existing, tndp.save_routes, routes),
+    ]:
+        if path:
+            save(path, *data, settings)
+            print(f"Saved {path}")
+    return summary, zones, links, dropped
 
 
 def save_nodes(path, zones, max_diameter_m, coverage_m):
@@ -216,6 +273,14 @@ def _path(text, folder):
     return str(folder / text) if text else None
 
 
+def _profile(text, _):
+    from streets import BUS_SPEEDS_KMH
+
+    if text not in BUS_SPEEDS_KMH:
+        raise ValueError
+    return text
+
+
 def _box(text, _):
     if not text:
         return None
@@ -238,6 +303,14 @@ SETTINGS = {
     "NODES": (_path, ""),
     "GRAPH": (_path, ""),
     "MAP": (_path, ""),
+    "STREETS": (_path, ""),
+    "BUS_SPEED_PROFILE": (_profile, "peak"),
+    "CANDIDATE_RULE": (_flag, "true"),
+    "MIN_POP": (_number, "200"),
+    "DETOUR_MAX": (_number, "2"),
+    "ZONES_TNDP": (_path, ""),
+    "GRAPH_TNDP": (_path, ""),
+    "ROUTES_EXISTING": (_path, ""),
 }
 
 
@@ -291,6 +364,13 @@ if __name__ == "__main__":
         save_graph(args.graph, zones, edges, max_diameter)
         print(f"\nGraph saved to {args.graph}")
 
+    tndp_result = None
+    if args.streets:
+        if blocks is None or metro_box is None:
+            sys.exit("STREETS needs BLOCKS and METRO_BOX")
+        tndp_summary, *tndp_result = build_tndp(args, official, new, blocks, metro_box, max_diameter)
+        summary |= tndp_summary
+
     if args.nodes:
         save_nodes(args.nodes, zones, max_diameter, args.coverage)
         print(f"\nZones saved to {args.nodes}")
@@ -301,5 +381,5 @@ if __name__ == "__main__":
         official_locations = list(dict.fromkeys((stop["lat"], stop["lng"]) for stop in official))
         new_stop_ids = [stop["id"].removeprefix("new_") for stop in new]
         summary["metroBox"] = metro_box
-        draw_map(official_locations, zones, args.map, blocks, args.coverage, metro_box, new_stop_ids, summary, edges)
+        draw_map(official_locations, zones, args.map, blocks, args.coverage, metro_box, new_stop_ids, summary, edges, tndp_result)
         print(f"Map saved to {args.map}")

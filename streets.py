@@ -1,0 +1,292 @@
+"""The drivable street network from OpenStreetMap, with bus travel times, for the TNDP.
+
+The network is downloaded once with OSMnx for the metro box (plus a margin) and cached as
+GraphML. Travel times are recomputed on every load, so changing BUS_SPEED_PROFILE needs no
+new download. See docs/street_network.md for the method and assumptions.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
+
+from geo import EARTH_RADIUS_M, ground_m, to_xyz
+
+# Commercial speed of public transport in Arequipa from the PMUS (Plan de Movilidad
+# Urbana Sostenible), km/h. The street network's average bus speed is scaled to this
+BUS_SPEEDS_KMH = {"peak": 7.3, "offpeak": 23.2}
+
+# Extra margin around the metro box, in degrees (about 1 km), so shortest paths between
+# points near the edge of the box can use streets just outside it
+DOWNLOAD_MARGIN_DEG = 0.01
+
+# Points along every street are sampled at most this far apart to find the nearest street
+SAMPLE_STEP_M = 10
+
+# Weights must be positive: scipy's shortest-path routines skip explicit zero entries
+MIN_WEIGHT = 1e-6
+
+
+def _download(path, metro_box):
+    import osmnx as ox
+
+    (north, west), (south, east) = metro_box
+    margin = DOWNLOAD_MARGIN_DEG
+    print(f"Downloading the drivable street network from OpenStreetMap (takes a few minutes)...")
+    ox.settings.use_cache = False
+    graph = ox.graph_from_bbox(
+        bbox=(west - margin, south - margin, east + margin, north + margin), network_type="drive", simplify=True
+    )
+    graph.graph["metro_box"] = " ".join(str(c) for c in (north, west, south, east))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    ox.save_graphml(graph, tmp)
+    tmp.replace(path)
+    return graph
+
+
+def load_streets(path, metro_box, speed_profile):
+    """The street network as a StreetGraph, downloading it to path the first time.
+
+    A cached network downloaded for a different metro box is downloaded again.
+    """
+    import osmnx as ox
+
+    box_text = " ".join(str(c) for c in (*metro_box[0], *metro_box[1]))
+    graph = None
+    if Path(path).exists():
+        graph = ox.load_graphml(path)
+        if graph.graph.get("metro_box") != box_text:
+            print(f"{path} was downloaded for another metro box")
+            graph = None
+    if graph is None:
+        graph = _download(path, metro_box)
+    return StreetGraph(graph, speed_profile)
+
+
+class StreetGraph:
+    """An undirected street graph as arrays, with lengths in meters and bus times in seconds.
+
+    Nodes are numbered 0..n-1 (osmid holds their OpenStreetMap ids). length and time are
+    symmetric scipy CSR matrices; between two nodes joined by several streets, each keeps
+    its own minimum.
+
+    Points (stops, blocks, zones) are placed on their nearest street: locate() finds the
+    street segment and how far along it the point is, and the routing methods insert the
+    points there as extra nodes. Distances are then measured from the point on the street,
+    not from the nearest intersection, which can be hundreds of meters away along an avenue.
+    """
+
+    def __init__(self, directed, speed_profile):
+        import osmnx as ox
+
+        self.profile = speed_profile
+        self.downloaded = directed.graph.get("created_date")
+        self.target_kmh = BUS_SPEEDS_KMH[speed_profile]
+
+        # One-way streets, measured before the direction is dropped
+        lengths = np.array([d["length"] for _, _, d in directed.edges(data=True)])
+        oneway = np.array([bool(d.get("oneway")) for _, _, d in directed.edges(data=True)])
+        self.oneway_share = float(lengths[oneway].sum() / lengths.sum())
+
+        # Free-flow speeds: maxspeed where tagged, else the mean maxspeed of the road type
+        ox.routing.add_edge_speeds(directed)
+        ox.routing.add_edge_travel_times(directed)
+        undirected = ox.convert.to_undirected(directed)
+
+        self.osmid = np.array(list(undirected.nodes))
+        index = {osmid: i for i, osmid in enumerate(self.osmid)}
+        self.lat = np.array([undirected.nodes[n]["y"] for n in self.osmid])
+        self.lng = np.array([undirected.nodes[n]["x"] for n in self.osmid])
+
+        u, v, length, seconds, highway, shapes = [], [], [], [], [], []
+        for a, b, d in undirected.edges(data=True):
+            u.append(index[a])
+            v.append(index[b])
+            length.append(d["length"])
+            seconds.append(d["travel_time"])
+            highway.append(d["highway"] if isinstance(d["highway"], str) else d["highway"][0])
+            shapes.append(np.array(d["geometry"].coords)[:, ::-1] if "geometry" in d else None)
+        u, v, length, seconds, highway = np.array(u), np.array(v), np.array(length), np.array(seconds), np.array(highway)
+
+        # Scale every speed by the same factor so the length-weighted average speed over the
+        # whole network (total length / total time) equals the PMUS commercial speed
+        self.free_flow_kmh = float(length.sum() / seconds.sum() * 3.6)
+        self.speed_factor = self.target_kmh / self.free_flow_kmh
+        seconds = seconds / self.speed_factor
+        speeds_kmh = length / seconds * 3.6
+        self.speed_by_type = {
+            hwy: (float(length[highway == hwy].sum() / 1000), float(length[highway == hwy].sum() / seconds[highway == hwy].sum() * 3.6))
+            for hwy in sorted(set(highway))
+        }
+        self.min_speed_kmh = float(speeds_kmh.min())
+        self.max_speed_kmh = float(speeds_kmh.max())
+        self.street_km = float(length.sum() / 1000)
+        self.edge_count = len(length)
+
+        self.edge_u, self.edge_v, self.edge_length, self.edge_time = u, v, length, seconds
+        loop = u == v
+        self.length = self._symmetric(u[~loop], v[~loop], length[~loop])
+        self.time = self._symmetric(u[~loop], v[~loop], seconds[~loop])
+        self._sample_streets(shapes)
+
+    def _symmetric(self, u, v, weights):
+        """Symmetric CSR matrix keeping the smallest weight between each pair of nodes."""
+        n = len(self.osmid)
+        a, b = np.minimum(u, v), np.maximum(u, v)
+        order = np.lexsort((weights, b, a))
+        a, b, weights = a[order], b[order], np.maximum(weights[order], MIN_WEIGHT)
+        first = np.concatenate(([True], (np.diff(a) != 0) | (np.diff(b) != 0)))
+        a, b, weights = a[first], b[first], weights[first]
+        return coo_matrix((np.concatenate((weights, weights)), (np.concatenate((a, b)), np.concatenate((b, a)))), shape=(n, n)).tocsr()
+
+    def _sample_streets(self, shapes):
+        """Points at most SAMPLE_STEP_M apart along every street, with their street and fraction along it."""
+        points, edges, fractions = [], [], []
+        for edge, shape in enumerate(shapes):
+            start = (self.lat[self.edge_u[edge]], self.lng[self.edge_u[edge]])
+            end = (self.lat[self.edge_v[edge]], self.lng[self.edge_v[edge]])
+            if shape is None:
+                shape = np.array([start, end])
+            elif np.abs(shape[0] - end).sum() < np.abs(shape[0] - start).sum():
+                shape = shape[::-1]  # make it run from edge_u to edge_v
+            xyz = to_xyz(shape)
+            steps = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+            along = np.concatenate(([0.0], np.cumsum(steps)))
+            total = max(along[-1], MIN_WEIGHT)
+            for i, step in enumerate(steps):
+                count = max(1, int(np.ceil(step / SAMPLE_STEP_M)))
+                parts = np.arange(count) / count
+                points.append(xyz[i] + parts[:, None] * (xyz[i + 1] - xyz[i]))
+                fractions.append((along[i] + parts * step) / total)
+                edges.append(np.full(count, edge))
+            points.append(xyz[-1:])
+            fractions.append([1.0])
+            edges.append([edge])
+        self._sample_xyz = np.vstack(points)
+        self._samples = cKDTree(self._sample_xyz)
+        self._sample_edge = np.concatenate(edges)
+        self._sample_fraction = np.concatenate(fractions)
+
+    def __len__(self):
+        return len(self.osmid)
+
+    def locate(self, lat_lng):
+        """The nearest point on a street to each (lat, lng) point.
+
+        Returns arrays: edge (street segment), fraction (0 at edge_u, 1 at edge_v),
+        distance_m (straight line from the point to the street), lat and lng of the point
+        on the street, and node (the nearer end of the segment, along it).
+        """
+        chord, sample = self._samples.query(to_xyz(lat_lng))
+        xyz = self._sample_xyz[sample]
+        edge = self._sample_edge[sample]
+        fraction = self._sample_fraction[sample]
+        return SimpleNamespace(
+            edge=edge,
+            fraction=fraction,
+            distance_m=ground_m(chord),
+            lat=np.degrees(np.arcsin(np.clip(xyz[:, 2] / EARTH_RADIUS_M, -1, 1))),
+            lng=np.degrees(np.arctan2(xyz[:, 1], xyz[:, 0])),
+            node=np.where(fraction <= 0.5, self.edge_u[edge], self.edge_v[edge]),
+        )
+
+    def _with_points(self, weight, located, pendant):
+        """The street graph with each located point inserted on its street as node n + i.
+
+        With pendant, each point also gets a node n + k + i linked to n + i by the point's
+        distance to the street, so routes start and end at the point itself.
+        """
+        n, k = len(self), len(located.edge)
+        edge = located.edge
+        full = (self.edge_length if weight == "length" else self.edge_time)[edge]
+        at = located.fraction * full
+        u, v = self.edge_u[edge], self.edge_v[edge]
+        point = n + np.arange(k)
+        loop = u == v
+        rows = [point, point[~loop]]
+        cols = [u, v[~loop]]
+        # On a loop both ends are the same node: keep the shorter way round
+        weights = [np.where(loop, np.minimum(at, full - at), at), (full - at)[~loop]]
+        # Points on the same street segment are also linked to their neighbours along it
+        order = np.lexsort((at, edge))
+        same = edge[order][1:] == edge[order][:-1]
+        rows.append(point[order][:-1][same])
+        cols.append(point[order][1:][same])
+        weights.append(np.diff(at[order])[same])
+        if pendant:
+            rows.append(n + k + np.arange(k))
+            cols.append(point)
+            weights.append(located.distance_m)
+        rows, cols = np.concatenate(rows), np.concatenate(cols)
+        weights = np.maximum(np.concatenate(weights), MIN_WEIGHT)
+        size = n + k * (2 if pendant else 1)
+        streets = (self.length if weight == "length" else self.time).tocoo()
+        return coo_matrix(
+            (
+                np.concatenate((streets.data, weights, weights)),
+                (np.concatenate((streets.row, rows, cols)), np.concatenate((streets.col, cols, rows))),
+            ),
+            shape=(size, size),
+        ).tocsr()
+
+    def walk_to_nearest(self, sources, targets):
+        """Walking distance in meters from each target point to the nearest source point.
+
+        A walk goes straight from the point to its nearest street, along the streets, and
+        straight from the street to the source. Returns (distance, index into sources,
+        each target's distance to its street); unreachable targets get inf and -1.
+        """
+        n, s = len(self), len(sources)
+        located = self.locate(list(sources) + list(targets))
+        k = len(located.edge)
+        graph = self._with_points("length", located, pendant=True)
+        distance, _, source = dijkstra(graph, directed=False, indices=n + k + np.arange(s), min_only=True, return_predecessors=True)
+        ends = n + k + s + np.arange(k - s)
+        source = source[ends]
+        return distance[ends], np.where(source >= 0, source - n - k, -1), located.distance_m[s:]
+
+    def between(self, points, pairs, weight, chunk=128):
+        """Shortest street distance (weight="length", meters) or bus time ("time", seconds) for pairs of points.
+
+        Each point is placed on its nearest street; the distance from the point to the street
+        isn't counted. pairs are (i, j) indices into points. Returns a list in the order of pairs.
+        """
+        n = len(self)
+        graph = self._with_points(weight, self.locate(points), pendant=False)
+        targets = {}
+        for a, b in pairs:
+            targets.setdefault(a, set()).add(b)
+        sources = sorted(targets)
+        result = {}
+        for start in range(0, len(sources), chunk):
+            part = sources[start : start + chunk]
+            for a, row in zip(part, dijkstra(graph, directed=False, indices=n + np.array(part))):
+                for b in targets[a]:
+                    result[(a, b)] = float(row[n + b])
+        return [result[pair] for pair in pairs]
+
+    def summary(self):
+        return {
+            "streetNodes": len(self),
+            "streetEdges": self.edge_count,
+            "streetKm": round(self.street_km),
+            "onewayShare": round(self.oneway_share, 3),
+            "speedProfile": self.profile,
+            "busSpeedKmh": self.target_kmh,
+            "freeFlowKmh": round(self.free_flow_kmh, 1),
+            "speedFactor": round(self.speed_factor, 3),
+        }
+
+    def print_summary(self):
+        print(f"\nStreet network - OpenStreetMap drivable streets, simplified and undirected:")
+        print(f"  Nodes: {len(self):,}; street segments: {self.edge_count:,}; {self.street_km:,.0f} km")
+        print(f"  One-way streets: {self.oneway_share:.1%} of street length (treated as two-way)")
+        print(
+            f"  Bus speed: free-flow average {self.free_flow_kmh:.1f} km/h scaled by {self.speed_factor:.3f} "
+            f"to the PMUS {self.profile} speed of {self.target_kmh:g} km/h "
+            f"(per street: {self.min_speed_kmh:.1f} to {self.max_speed_kmh:.1f} km/h)"
+        )

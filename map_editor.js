@@ -13,6 +13,9 @@
     stop: "red",
     zone: "purple",
     newStop: "limegreen",
+    tndp: "darkgreen",
+    candidate: "gold",
+    dropped: "crimson",
     edge: "teal",
     noEdges: "gray",
     cutOff: "black",
@@ -35,13 +38,14 @@
   // other's clicks), so blocks are drawn first. New stops are HTML markers floating above it.
 
   // Blocks: clicks pass through to the map, so you can add a stop on top of a block
-  const blocks = CONFIG.blocks.map(([lat, lng, population, id, officialCovered]) => {
+  const blocks = CONFIG.blocks.map(([lat, lng, population, id, officialCovered, tndpZone, walkM]) => {
+    const tndp = tndpZone === null || tndpZone === undefined ? "" : `<br>TNDP zone ${tndpZone}, ${formatNumber(walkM)} m walk to its nearest stop`;
     const marker = L.circleMarker([lat, lng], {
       radius: 2,
       weight: 0,
       fillOpacity: 0.7,
       fillColor: officialCovered ? COLORS.covered : COLORS.uncovered,
-    }).bindTooltip(`Block ${id}, population ${population}`);
+    }).bindTooltip(`Block ${id}, population ${population}${tndp}`);
     (officialCovered ? layers.covered : layers.uncovered).addLayer(marker);
     return { lat, lng, population, officialCovered, covered: officialCovered, marker };
   });
@@ -82,6 +86,34 @@
     })
       .bindTooltip(`Zone ${from} → zone ${to}: ${formatNumber(distanceM)} m (mean), used by ${routeCount} route(s)`)
       .addTo(layers.graphEdges);
+  }
+
+  // TNDP links between neighbouring zones (straight lines here; their times follow the streets),
+  // drawn right above the route graph. Clicks bubble to the map
+  const tndp = CONFIG.tndp;
+  const tndpZoneById = new Map(tndp ? tndp.zones.map((zone) => [zone[2], zone]) : []);
+  // reason is why the link was dropped (also kept on links put back), or null
+  function tndpLink([a, b, minutes, streetM, straightM, reason], style, layer, putBack) {
+    const [za, zb] = [tndpZoneById.get(a), tndpZoneById.get(b)];
+    const street = streetM === null ? "no street path" : `${formatNumber(streetM)} m by street`;
+    const note = !reason ? "" : putBack ? `<br>Put back to join its group to the rest (dropped for: ${reason})` : `<br>Dropped: ${reason}`;
+    L.polyline(
+      [
+        [za[0], za[1]],
+        [zb[0], zb[1]],
+      ],
+      style
+    )
+      .bindTooltip(`TNDP zones ${a} - ${b}: ${minutes} min by bus, ${street}, ${formatNumber(straightM)} m straight${note}`)
+      .addTo(layer);
+  }
+  if (tndp) {
+    for (const link of tndp.links) {
+      tndpLink(link, { color: COLORS.tndp, weight: 2, opacity: 0.8, dashArray: link[5] ? "6 4" : null }, layers.tndpLinks, true);
+    }
+    for (const link of tndp.dropped) {
+      tndpLink(link, { color: COLORS.dropped, weight: 2, opacity: 0.8, dashArray: "4 4" }, layers.tndpDropped, false);
+    }
   }
 
   // Zone membership: a line from every stop location to its zone's medoid, drawn under the
@@ -133,6 +165,21 @@
       .addTo(layers.zones);
   }
 
+  // TNDP zones (rings) and the candidate nodes for uncovered blocks (gold dots), above the zones
+  if (tndp) {
+    for (const [lat, lng, id, kind, population, meanWalkM, groupPopulation] of tndp.zones) {
+      const walk = meanWalkM === null ? "" : `, mean walk ${formatNumber(meanWalkM)} m`;
+      const text = `TNDP zone ${id} (${kind.replace("_", "-")}): population ${formatNumber(population)}${walk}`;
+      L.circleMarker([lat, lng], { radius: 9, color: COLORS.tndp, weight: 2, fillOpacity: 0, bubblingMouseEvents: false })
+        .bindTooltip(text)
+        .addTo(layers.tndpZones);
+      if (kind !== "candidate") continue;
+      L.circleMarker([lat, lng], { radius: 6, color: "black", weight: 1, fillColor: COLORS.candidate, fillOpacity: 1, bubblingMouseEvents: false })
+        .bindTooltip(`Candidate node, ${text}<br>Its group of uncovered blocks: ${formatNumber(groupPopulation)} people`)
+        .addTo(layers.tndpCandidates);
+    }
+  }
+
   // Graph problem zones: a wider ring around zones the graph can't fully connect
   function problemRing(id, color, text) {
     const [lat, lng] = zoneById.get(id);
@@ -152,7 +199,7 @@
 
   // Switching a layer back on in the layer list draws it on top of everything. Restore the
   // order: blocks at the bottom, then the layers listed here from bottom to top
-  const stackOrder = ["graphEdges", "zoneLinks", "stops", "zones", "graphProblems"];
+  const stackOrder = ["graphEdges", "tndpLinks", "tndpDropped", "zoneLinks", "stops", "zones", "tndpZones", "tndpCandidates", "graphProblems"];
   map.on("overlayadd", (event) => {
     const added = Object.keys(layers).find((key) => layers[key] === event.layer);
     if (added === "covered" || added === "uncovered") {
@@ -197,6 +244,18 @@
       lines.push(
         `Graph: ${formatNumber(s.graphEdges)} directed edges (median ${formatNumber(s.medianEdgeM)} m, longest ${formatNumber(s.longestEdgeM)} m); ${formatNumber(s.zonesWithoutEdges)} zones with no edges`,
         `Largest strongly connected group: ${formatNumber(s.largestStronglyConnected)} of ${formatNumber(s.zones)} zones`
+      );
+    }
+    if (s.tndpZones !== undefined) {
+      const total = s.totalPopulation;
+      const t = s.tndpLinkTimeMin;
+      lines.push(
+        `<b>TNDP on the street network</b> (existing routes at the ${s.speedProfile} PMUS speed ${s.busSpeedKmh} km/h; network ${s.networkBusKmh} km/h)`,
+        `Uncovered population, walking (${s.walkNetwork === "walk" ? "pedestrian network" : "drivable streets"}): ${formatNumber(s.uncoveredWalkOfficial)} official only; ${formatNumber(s.uncoveredWalkRule)} + ${formatNumber(s.stopsRule)} candidates (chosen by walking); ${formatNumber(s.uncoveredWalkHandPlaced)} + ${formatNumber(s.stopsHandPlaced)} hand-placed`,
+        `Uncovered population, straight line: ${formatNumber(s.uncoveredOfficial)} official only; ${formatNumber(s.uncoveredRule)} + candidates; ${formatNumber(s.uncoveredHandPlaced)} + hand-placed`,
+        `Zones: ${formatNumber(s.tndpZones)} (${formatNumber(s.tndpCandidateZones)} candidates); within ${CONFIG.coverageM} m walk: ${formatPercent(s.tndpPopulationWithinWalk, s.tndpPopulation)} of people; mean walk ${s.tndpWalkMeanM} m`,
+        `Links: ${formatNumber(s.tndpLinks)} (${formatNumber(s.tndpDropped)} dropped for detour or length, ${s.tndpReinstated} put back); ${s.tndpComponents} component(s); bus time median ${t.p50} min, max ${t.p100} min`,
+        `Existing routes: ${formatNumber(s.routeSegmentsWithoutLink)} of ${formatNumber(s.routeSegments)} zone pairs with no direct link; ${s.routesExpanded} of ${s.routeDirections} routes expanded; ${s.bouncesTrimmed} filling bounces trimmed; ${s.routesRevisitingOnPath} still revisit a zone`
       );
     }
     const box = s.metroBox ? `NW ${s.metroBox[0].join(", ")} / SE ${s.metroBox[1].join(", ")}` : "none";

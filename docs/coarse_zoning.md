@@ -6,29 +6,38 @@ This step groups the fine zones into a coarse layer of about 100–150 zones for
 
 | Output | Contents |
 |---|---|
-| `zones_coarse.json` | Coarse zones: medoid, district, fine zones, blocks, population, access walk |
+| `zones_coarse.json` | Coarse zones: medoid, district(s), fine zones, blocks, population, flat and Tobler access walk |
 | `graph_coarse.json` | Undirected coarse graph, weighted by bus minutes between medoids |
-| `routes_existing_coarse.json` | Each existing route as a sequence of coarse zones |
-| `fine_to_coarse.json` | Fine zone → coarse zone, and every census block → fine zone → coarse zone |
-| `stops.html` | Three new layers (see [Map](#map)) |
+| `routes_existing_coarse.json` | Each existing route as a sequence of coarse zones (true walks, for evaluating today's network) |
+| `routes_existing_coarse_simple.json` | The same routes with every loop cut out, so no route visits a coarse zone twice |
+| `fine_to_coarse.json` | Fine zone → coarse zone, and every census block → fine zone → coarse zone, with its walk times |
+| `stops.html` | Four new layers (see [Map](#map)) |
+| `dem.py` | Downloads the Copernicus DEM tiles and samples elevations |
 
-All figures come from the run with the settings in `.env`: the fine layer of [street_network.md](street_network.md) (1,079 zones, peak speeds), `N_COARSE=125`, `N_COARSE_COMPARE=100 125 150`, `COARSE_POP_CAP=2` and `WALK_SPEED_KMH=5`.
+All figures come from the run with the settings in `.env`:
+- the fine layer of [street_network.md](street_network.md) (1,079 zones, peak speeds);
+- `N_COARSE=125`, `N_COARSE_COMPARE=100 125 150`, `COARSE_POP_CAP=2`, `COARSE_MIN_POP=1000`, `WALK_SPEED_KMH=5`;
+- `DEM=data/dem`.
 
 ## Running it
 
-The coarse step runs at the end of `python build_stops.py` when `N_COARSE` is above 0 (it needs `STREETS`). It takes about 1 s per N on top of the fine build.
+The coarse step runs at the end of `python build_stops.py` when `N_COARSE` is above 0 (it needs `STREETS`). The zoning takes about 1 s per N on top of the fine build; the Tobler times take a few seconds more.
+
+The DEM tiles are downloaded the first time, by the build or by `python dem.py [settings.env]`.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `N_COARSE` | `0` (off) | Number of coarse zones saved to the outputs and drawn on the map |
 | `N_COARSE_COMPARE` | (none) | Also build and report these numbers of zones, to compare |
 | `COARSE_POP_CAP` | `2` | A merge may only make a zone hold more than this × the mean population per zone when no other merge is left |
-| `WALK_SPEED_KMH` | `5` | Walking speed that turns access walks into minutes |
-| `ZONES_COARSE`, `GRAPH_COARSE`, `ROUTES_COARSE`, `FINE_TO_COARSE` | (off) | Output paths |
+| `COARSE_MIN_POP` | `1000` | A district piece with fewer people is merged across the district boundary (see [exceptions](#district-exceptions)) |
+| `WALK_SPEED_KMH` | `5` | Flat walking speed for the access times |
+| `DEM` | (off) | Folder of Copernicus DEM GLO-30 tiles, git-ignored. Set it to also get Tobler walking times |
+| `ZONES_COARSE`, `GRAPH_COARSE`, `ROUTES_COARSE`, `ROUTES_COARSE_SIMPLE`, `FINE_TO_COARSE` | (off) | Output paths |
 
 ## 1. Districts
 
-A coarse zone must stay inside one district, so census and PMUS figures per district add up exactly.
+A coarse zone must stay inside one district, so census and PMUS figures per district add up exactly. The only exceptions are the 6 tiny pieces [below](#district-exceptions).
 
 **Why not district polygons.** The task asks for the INEI district polygons, but no precise copy could be downloaded by script:
 - geoBoundaries has no Peru district layer.
@@ -41,7 +50,10 @@ A coarse zone must stay inside one district, so census and PMUS figures per dist
 - **Blocks in another district's zone.** 124 fine zones straddle a boundary; they own 617 blocks (29,503 people) of another district. At the coarse level, each of those blocks is given instead to the fine zone **of its own district** whose stop it reaches first on foot (pedestrian network, as in the fine layer). Its extra walk is a median 212 m, at most 2,711 m.
 - **The fine layer is unchanged.** `zones_tndp.json` still assigns those blocks by plain nearest stop. `fine_to_coarse.json` lists, for every block, both fine zones (TNDP and the one it counts in here).
 
-Every block's coarse zone is checked to be in the block's own district. The coarse populations per district equal the census totals per district.
+**Checks in the code** (`coarse.build`, run for every N):
+- Every block's coarse zone is in the block's own district, unless that zone absorbed an exception piece of the block's district.
+- Every zone holds one district plus its exceptions' districts.
+- The population of the blocks, summed by each block's own district code, equals the census total of that district.
 
 If precise INEI district polygons become available, they could replace the majority rule for the fine zones' districts. The block codes would still decide where each block counts.
 
@@ -51,16 +63,16 @@ If precise INEI district polygons become available, they could replace the major
 - **Contiguity:** only fine zones linked in `graph_tndp.json` can be merged, so every coarse zone is one connected piece of the fine graph. It never spans a river or ravine without a link: dropped links don't count, reinstated ones do.
 - **Districts:** only fine zones of the same district can be merged.
 
-The fine zones linked within each district form **26 pieces**, so at least 26 coarse zones are needed. 12 districts are one piece each, and 7 (040107, 040112, 040116, 040123, 040124, 040126, 040128) have two pieces each.
+The fine zones linked within each district form **26 pieces**: 12 districts are one piece each, and 7 (040107, 040112, 040116, 040123, 040124, 040126, 040128) have two pieces each.
 
 **Method** (`coarse.regionalise`): a constrained agglomeration on bus travel time, with population as the weight.
 1. **Travel time** between fine zones is the shortest bus time along the fine links (peak, minutes).
 2. **Start.** Every fine zone starts as its own region. A region's **medoid** is its member fine zone with the smallest population-weighted travel time to the other members.
 3. **Merge criterion.** At each step, merge the two regions that are linked, in the same district, and whose union adds the least to the total **population × travel time from each fine zone to its region's medoid** (the p-median cost). This keeps regions compact in travel time, weighting every fine zone by its people.
 4. **Balance.** A merge that would make a region hold more than `COARSE_POP_CAP` (2) × the mean population per region is only taken when no other merge is left, smallest union first.
-5. **Stop** at `N_COARSE` regions.
+5. **Tiny pieces.** The merging stops at `N_COARSE` + the number of tiny district pieces, then merges each tiny piece across its boundary (below). The result is exactly `N_COARSE` zones.
 
-**Deterministic.** Ties go to the pair whose medoids are closest, then the lowest ids. Coarse zones are numbered by district, then by their lowest fine zone id. Two runs give byte-identical outputs.
+**Deterministic.** Ties go to the pair whose medoids are closest, then the lowest ids. Coarse zones are numbered by district, then by their lowest fine zone id. Two runs in separate processes give byte-identical outputs.
 - **Zones without people.** Every fine zone gets a tiny extra weight (0.001 people), so zones with no people still get a geometric medoid and are merged with their nearest neighbour first.
 
 **Why not scikit-learn or spopt.**
@@ -73,118 +85,219 @@ The fine zones linked within each district form **26 pieces**, so at least 26 co
 - A cap of 3 lets central regions grow large.
 - 2 is the compromise.
 
+### District exceptions
+
+A district piece with fewer than `COARSE_MIN_POP` (1,000) people has no same-district neighbour to grow with. Left alone it would be a coarse zone of a few dozen to a few hundred people. Each such piece is merged into the **linked coarse zone of another district whose medoid is closest in travel time**, and is listed in that zone's `exceptions`. The zone's `district` stays the host's; `districts` lists both.
+
+| Piece (district) | Fine zones | People | Merged into coarse zone (district) |
+|---|---:|---:|---|
+| 040107 | 2 | 567 | 113 (040129) |
+| 040126 | 3 | 163 | 40 (040104) |
+| 040112 | 2 | 63 | 116 (040129) |
+| 040116 | 3 | 583 | 48 (040105) |
+| 040124 | 1 | 60 | 44 (040104) |
+| 040123 | 1 | 250 | 89 (040117) |
+
+These 1,686 people are the only ones in a coarse zone of another district. District figures still add up exactly when summed by block, because `fine_to_coarse.json` keeps every block's district code. The same 6 pieces are exceptions at N = 100, 125 and 150.
+
+The 040116 piece (fine zones 615, 617 and 618) is far from its host's medoid. Zone 48 now has the largest worst-case time from a fine zone to its medoid, 51.7 min. Without the exceptions, the largest was 41.8 min.
+
 ## 3. Coarse graph
 
 - **Node:** one per coarse zone, at its **population-weighted medoid fine zone** (its point: a real stop, or a candidate).
 - **Edge:** between two coarse zones that contain linked fine zones. Its weight `time_min` is the shortest bus time between the two medoids on the fine graph, in minutes; `fine_links` counts the fine links between them.
 - **Stored per coarse zone:**
-  - `population`, `district`, `fine_zones`, `block_rows`;
-  - `mean_walk_m` and `mean_walk_min`: the population-weighted mean walk from its blocks to their nearest stop, at 5 km/h. This is for the access term;
-  - `max_time_to_medoid_min`: the bus time from its farthest fine zone to its medoid.
-
-The walk is the fine-level walk, or for moved blocks the walk to their own district's stop.
+  - `population`, `district` (main), `districts`, `exceptions`, `fine_zones`, `block_rows`;
+  - `max_time_to_medoid_min`: the bus time from its farthest fine zone to its medoid;
+  - the access walk from its blocks to their nearest stop, population-weighted: `mean_walk_m` and `mean_walk_min` (flat, 5 km/h), and `mean_walk_tobler_min` (with slope, [section 6](#6-walking-times-with-slope-tobler)).
 
 ## 4. Existing routes on the coarse graph
 
-Each route in `routes_existing.json` becomes two sequences, with consecutive repeats collapsed:
+**`routes_existing_coarse.json`.** Each route in `routes_existing.json` becomes two sequences, with consecutive repeats collapsed:
 - `zones`, from its own stops' fine zones;
 - `path`, from its fine `path`. This is a valid walk on the coarse graph: every consecutive pair is a coarse edge (checked).
 
-`non_adjacent_pairs` lists consecutive pairs of `zones` with no coarse edge, and `revisited_zones` lists the zones that appear more than once on `path`.
+`non_adjacent_pairs` lists consecutive pairs of `zones` with no coarse edge, and `revisited_zones` lists the zones that appear more than once on `path`. These are the true walks, for evaluating today's network.
+
+**`routes_existing_coarse_simple.json`.** The same paths with **every loop erased** (`coarse.erase_loops`):
+- Follow the path; when a zone comes back, cut everything since its first visit.
+- The result visits each coarse zone once and is still a walk on the coarse graph: the zone after the cut follows the reappearing zone, as it did before.
+- For each route it stores the simple `path`, `zones_before` / `zones_after`, `time_before_min` / `time_after_min` (sum of coarse edge times along the path), and `too_short` (fewer than 2 zones).
+
+Results at N = 125:
+- **162 of 241 routes change.** They lose a median of 2 coarse zones, at most 28.
+- **Route time on the coarse graph** falls by a median of 26.9 min (21%); for the middle 80% of changed routes, the fall is 10% to 36%. Most cuts are A→B→A bounces along district-boundary avenues (see [Findings](#findings)), each removing two coarse edges.
+- **2 routes end up shorter than 2 zones:** the two directions of **Simon Bolivar**. Both start and end in coarse zone 116 (circular routes), so erasing loops leaves only [116]: 29 → 1 zones (464 → 0 min) and 25 → 1 zones (321 → 0 min). They need a different treatment, such as splitting at the farthest zone, before the optimizer can use them.
+- **No other route loses more than half its time.** The next largest cuts are Uchumayo (340 → 219 min), Cural (396 → 275 min) and A: Pachacutec (259 → 147 min).
 
 ## 5. Report per N_COARSE
+
+With the tiny-piece exceptions merged:
 
 | | N = 100 | **N = 125** | N = 150 |
 |---|---:|---:|---:|
 | Coarse zones | 100 | **125** | 150 |
-| Population min / p10 / median / max | 60 / 3,279 / 10,355 / 20,441 | **60 / 3,414 / 7,837 / 16,238** | 60 / 2,994 / 6,804 / 13,517 |
-| Population coefficient of variation | 0.51 | **0.50** | 0.45 |
-| Zones under 1,000 people | 6 | **6** | 6 |
-| Worst time fine zone → medoid, median / p90 / max (min) | 11.6 / 21.6 / 41.8 | **9.8 / 20.3 / 41.8** | 8.4 / 18.4 / 41.8 |
-| Edges | 223 | **287** | 350 |
-| Degree min / median / max | 1 / 4 / 8 | **1 / 5 / 10** | 1 / 5 / 9 |
+| Population min / p10 / median / max | 1,394 / 4,917 / 9,536 / 19,977 | **1,394 / 3,813 / 7,420 / 16,238** | 1,394 / 3,439 / 6,536 / 13,517 |
+| Population coefficient of variation | 0.44 | **0.44** | 0.39 |
+| Zones under 1,000 people | 0 | **0** | 0 |
+| District exceptions | 6 | **6** | 6 |
+| Worst time fine zone → medoid, median / p90 / max (min) | 11.4 / 22.5 / 55.4 | **9.8 / 20.0 / 51.7** | 8.5 / 18.1 / 51.7 |
+| Edges | 230 | **293** | 352 |
+| Degree min / median / max | 1 / 5 / 9 | **1 / 5 / 10** | 1 / 5 / 9 |
 | Connected components | 1 | **1** | 1 |
-| Edge time median / max (min) | 16.4 / 65.9 | **14.5 / 65.8** | 13.4 / 65.8 |
-| Route length in coarse zones (path): min / p10 / median / p90 / max | 4 / 7 / 13 / 19 / 32 | **5 / 8 / 14 / 21 / 32** | 6 / 9 / 15 / 22 / 34 |
-| Routes under 2 coarse zones | 0 | **0** | 0 |
-| Non-adjacent consecutive pairs (own stops) | 51 in 45 routes | **55 in 48 routes** | 60 in 51 routes |
-| Routes revisiting a coarse zone (path) | 161 | **169** | 167 |
+| Edge time median / max (min) | 15.8 / 71.2 | **14.2 / 71.2** | 13.0 / 65.8 |
+| Route length in coarse zones (path): min / p10 / median / p90 / max | 4 / 7 / 13 / 19 / 32 | **5 / 8 / 14 / 20 / 29** | 6 / 9 / 15 / 22 / 30 |
+| Routes under 2 coarse zones (true walks) | 0 | **0** | 0 |
+| Non-adjacent consecutive pairs (own stops) | 53 in 48 routes | **48 in 44 routes** | 52 in 45 routes |
+| Routes revisiting a coarse zone (true walks) | 162 | **162** | 165 |
 
-**Coarse zones per district:**
+**Coarse zones per district** (by main district; the smallest is now 040106, a whole district of 1,394 people):
 
 | District | Population | N = 100 | N = 125 | N = 150 |
 |---|---:|---:|---:|---:|
 | 040101 | 55,167 | 5 | 6 | 8 |
 | 040102 | 85,757 | 7 | 8 | 11 |
-| 040103 | 91,187 | 7 | 9 | 10 |
-| 040104 | 196,909 | 18 | 24 | 28 |
+| 040103 | 91,187 | 8 | 9 | 12 |
+| 040104 | 196,909 | 19 | 25 | 31 |
 | 040105 | 12,905 | 1 | 2 | 2 |
 | 040106 | 1,394 | 1 | 1 | 1 |
-| 040107 | 49,454 | 5 | 7 | 8 |
+| 040107 | 49,454 | 5 | 6 | 7 |
 | 040109 | 62,051 | 6 | 8 | 9 |
-| 040110 | 60,361 | 5 | 6 | 8 |
+| 040110 | 60,361 | 5 | 7 | 8 |
 | 040111 | 4,253 | 1 | 1 | 1 |
 | 040112 | 131,073 | 12 | 13 | 17 |
-| 040116 | 4,368 | 2 | 2 | 2 |
+| 040116 | 4,368 | 1 | 1 | 1 |
 | 040117 | 23,913 | 3 | 3 | 4 |
-| 040122 | 75,145 | 8 | 10 | 11 |
-| 040123 | 16,065 | 2 | 3 | 3 |
-| 040124 | 13,773 | 3 | 4 | 4 |
-| 040126 | 25,247 | 4 | 4 | 5 |
+| 040122 | 75,145 | 9 | 10 | 11 |
+| 040123 | 16,065 | 1 | 2 | 2 |
+| 040124 | 13,773 | 2 | 3 | 3 |
+| 040126 | 25,247 | 3 | 3 | 4 |
 | 040128 | 31,794 | 4 | 5 | 6 |
-| 040129 | 81,476 | 6 | 9 | 12 |
-
-At N = 125, the mean walk per coarse zone is median 2.4 min (p90 3.8 min, max 20.6 min, in a peripheral zone).
+| 040129 | 81,476 | 7 | 12 | 12 |
 
 ### Findings
 
-- **Small zones are district fragments.** All 6 zones under 1,000 people (60 to 583 people, 1 to 3 fine zones each) are pieces of a district that the link and district rules leave with nothing to merge with. There are 6 at every N.
-- **The worst fine zone is in district 040124.** The 41.8 min maximum is one zone of 25 fine zones with 1,874 people, on the city edge. It is cheap to merge under the p-median cost because so few people live there.
-- **District boundaries cause most route revisits.** About 70% of the routes revisit a coarse zone on their path. Of the 380 A→B→A bounces at N = 125, **291 cross a district boundary**. District boundaries often run along the avenues the buses use, so a route along one keeps switching between the coarse zones on either side. 148 routes already revisit a zone using their own stops alone, before the fine filling. This is the price of the district rule. If the optimizer needs simple routes, the coarse paths will need trimming, or the district rule relaxing along shared avenues.
+- **No more tiny zones.** The 6 district fragments of 60 to 583 people are now exceptions merged across a boundary. The smallest zone is a whole district (040106, 1,394 people).
+- **The worst fine zone is in host zone 48 (51.7 min at N = 125 and 150, 55.4 min at N = 100).** It absorbed the far-off 040116 piece, which was the nearest linked option.
+- **District boundaries cause most route revisits.** About two thirds of the routes revisit a coarse zone on their true path. In the earlier run without exceptions, 291 of the 380 A→B→A bounces at N = 125 crossed a district boundary. District boundaries often run along the avenues the buses use, so a route along one keeps switching between the coarse zones on either side. `routes_existing_coarse_simple.json` removes these loops for the optimizer.
 - **Non-adjacent pairs** (about 50 per N) come from the fine layer: a route's consecutive stops sit in fine zones with no link between them. The `path` sequences have none.
 
 ### Recommendation: N_COARSE = 125
 
 - **It is inside the GNN training range** (about 20–130 nodes) with some margin. 150 is outside it.
-- **It is more compact than 100.** The worst fine zone is a median 9.8 min from its medoid, against 11.6 min at 100, and zone population is median 7,837 with max 16,238 (20,441 at 100). Balance is similar (coefficient of variation 0.50 against 0.51).
-- **Routes stay meaningful.** They have a median of 14 coarse zones (p10 8), and none falls under 2.
-- **The graph is well connected:** 287 edges, median degree 5, one component.
+- **It is more compact than 100.** The worst fine zone is a median 9.8 min from its medoid, against 11.4 min at 100, and zone population is median 7,420 with max 16,238 (19,977 at 100). Balance is the same (coefficient of variation 0.44).
+- **Routes stay meaningful.** They have a median of 14 coarse zones (p10 8) as true walks, and all but the two circular Simon Bolivar routes keep at least 2 zones as simple paths.
+- **The graph is well connected:** 293 edges, median degree 5, one component.
 
-150 is slightly better balanced and more compact, but leaves the GNN training range. 100 is the choice if the GNN works best at its smaller sizes.
+## 6. Walking times with slope (Tobler)
+
+**Elevation.** `dem.py` downloads the **Copernicus DEM GLO-30** tiles covering the metro box (plus 0.01°):
+- They come from the public AWS bucket `copernicus-dem-30m`, with no key, into `DEM` (`data/dem/`, git-ignored).
+- The study area needs one tile, `Copernicus_DSM_COG_10_S17_00_W072_00_DEM` (lat −17…−16, lon −72…−71, 40 MB).
+- Every walk-network node gets an elevation by bilinear interpolation (read with `rasterio`). As a check, the Plaza de Armas comes out at 2,339 m.
+
+**Speeds** (`streets.StreetGraph.set_tobler`):
+- Each walk segment's slope is s = (elevation at its end − elevation at its start) / length.
+- **Tobler's hiking function** gives v = 6 · exp(−3.5 · |s + 0.05|) km/h: 5.04 km/h on the flat, fastest (6 km/h) on a gentle 5% descent, 3.55 km/h up a 10% slope.
+- Both directions are kept (start→end with s, end→start with −s), so the walk graph is directed.
+- The straight legs between a block or stop and its path are walked at the flat Tobler speed (5.04 km/h), since no slope is known there.
+
+**Access time.** For each block, the fastest walk **to any stop of its own coarse zone**, block to stop (uphill and downhill as they are), on the pedestrian network. This uses one reversed multi-source Dijkstra per coarse zone (`tobler_to_nearest`).
+- **The flat time** is the block's walk to its nearest stop at 5 km/h. That stop is always in the block's coarse zone, so both times have the same set of stops to choose from.
+- **Per coarse zone,** the population-weighted means are `mean_walk_min` (flat) and `mean_walk_tobler_min`.
+- **Per block,** `fine_to_coarse.json` stores both times.
+
+**Results at N = 125:**
+- **Mean access time:** 2.64 min flat, **2.80 min** with slope (+6%).
+- **Per block,** the median change is +0.1 min, the 90th percentile +1.25 min and the 99th +5.8 min. 34% of blocks are faster with slope (downhill to their stop, or Tobler's flat 5.04 km/h against 5).
+- **Per coarse zone,** median 2.4 → 2.5 min, 90th percentile 3.7 → 4.2 min.
+
+**Flat vs Tobler access time per district** (population-weighted, minutes):
+
+| District | People | Flat median | Flat p90 | Tobler median | Tobler p90 |
+|---|---:|---:|---:|---:|---:|
+| 040101 | 55,167 | 2.3 | 4.1 | 2.2 | 4.3 |
+| 040102 | 85,757 | 2.0 | 3.8 | 2.1 | 4.2 |
+| 040103 | 91,187 | 2.2 | 3.9 | 2.2 | 4.4 |
+| 040104 | 196,909 | 2.4 | 4.3 | 2.4 | 4.5 |
+| 040105 | 12,905 | 2.0 | 6.0 | 2.1 | 6.2 |
+| 040106 | 1,394 | 6.4 | 9.5 | 7.2 | 11.2 |
+| 040107 | 49,454 | 2.1 | 3.8 | 2.2 | 4.5 |
+| 040109 | 62,051 | 2.1 | 3.8 | 2.1 | 4.5 |
+| 040110 | 60,361 | 1.9 | 3.6 | 2.0 | 3.9 |
+| 040111 | 4,253 | 3.6 | 14.4 | 3.7 | 15.3 |
+| 040112 | 131,073 | 1.9 | 3.5 | 2.0 | 4.1 |
+| 040116 | 4,368 | 2.7 | 5.4 | 3.2 | 6.9 |
+| 040117 | 23,913 | 2.4 | 5.7 | 2.8 | 6.2 |
+| 040122 | 75,145 | 2.2 | 3.9 | 2.3 | 4.2 |
+| 040123 | 16,065 | 2.2 | 4.7 | 2.4 | 5.7 |
+| 040124 | 13,773 | 2.5 | 4.8 | 2.6 | 5.8 |
+| 040126 | 25,247 | 2.3 | 4.6 | 2.2 | 4.6 |
+| 040128 | 31,794 | 3.2 | 16.2 | 3.3 | 18.0 |
+| 040129 | 81,476 | 2.1 | 3.7 | 2.1 | 3.8 |
+
+Slope changes medians little; it mostly lengthens the long walks (90th percentiles). The 90th percentile grows most in 040116, 040106, 040123, 040124, 040107, 040109 and 040112, and barely changes in 040101, 040126 and 040129.
+
+**The 10 coarse zones where slope adds the most** (population-weighted mean access time, minutes):
+
+| Coarse zone | District | People | Flat | Tobler | Added |
+|---:|---|---:|---:|---:|---:|
+| 111 | 040128 | 6,682 | 12.1 | 13.9 | +1.8 |
+| 81 | 040112 | 6,289 | 2.8 | 3.8 | +1.0 |
+| 78 | 040112 | 9,123 | 3.0 | 3.8 | +0.8 |
+| 54 | 040107 | 3,043 | 8.9 | 9.7 | +0.8 |
+| 53 | 040107 | 9,607 | 2.3 | 3.1 | +0.7 |
+| 103 | 040124 | 5,095 | 3.5 | 4.2 | +0.7 |
+| 62 | 040109 | 4,335 | 2.6 | 3.3 | +0.7 |
+| 50 | 040106 | 1,394 | 6.7 | 7.4 | +0.7 |
+| 61 | 040109 | 5,927 | 2.5 | 3.2 | +0.7 |
+| 88 | 040117 | 7,257 | 2.2 | 2.8 | +0.6 |
+
+**Caveats.**
+- **GLO-30 is a surface model (DSM).** It includes buildings and trees, so elevations along streets mix in rooftops, and short segments get noisy slopes: the walk segments' median |slope| is 4.2%, p90 12.5%. In the historic centre (within 1 km of the Plaza de Armas), the ground changes by at most about 40 m over 1 km, yet its segments still show a median |slope| of 3.2%, partly building noise. The noise doesn't seem to bias the result: in district 040101 the Tobler and flat medians are within 0.1 min (2.2 against 2.3), because small slopes partly cancel, downhill legs are faster, and Tobler's flat speed is slightly above 5 km/h. A bare-earth model (such as FABDEM) would be cleaner.
+- **The slope is end to end.** A segment's slope uses only its two end nodes, so a long simplified segment that goes up and down averages its hills away.
 
 ## Output formats
 
 **`zones_coarse.json`**
-- Settings (fine-layer settings plus `n_coarse, coarse_pop_cap, walk_speed_kmh, districts, method`).
-- `zones: [{id, lat, lng, medoid, district, fine_zones, population, block_rows, max_time_to_medoid_min, mean_walk_m, mean_walk_min}]`. `medoid` is a fine zone id; `lat`, `lng` are its point.
+- Settings (fine-layer settings plus `n_coarse, coarse_pop_cap, coarse_min_pop, walk_speed_kmh, tobler, districts, method`).
+- `zones: [{id, lat, lng, medoid, district, districts, exceptions, fine_zones, population, block_rows, max_time_to_medoid_min, mean_walk_m, mean_walk_min, mean_walk_tobler_min}]`.
+  - `medoid` is a fine zone id; `lat`, `lng` are its point.
+  - `exceptions: [{coarse_zone, fine_zones, district, population}]` lists the tiny pieces it absorbed.
 
 **`graph_coarse.json`**
 - Settings, `directed: false`.
-- `nodes: [{id, lat, lng, medoid, district, population, mean_walk_min}]`.
+- `nodes: [{id, lat, lng, medoid, district, districts, population, mean_walk_min, mean_walk_tobler_min}]`.
 - `edges: [{a, b, time_min, fine_links}]`, with `a < b`.
 
 **`routes_existing_coarse.json`**
 - Settings.
 - `routes: [{id, short_name, long_name, zones, path, non_adjacent_pairs, revisited_zones}]`.
 
+**`routes_existing_coarse_simple.json`**
+- Settings.
+- `routes: [{id, short_name, long_name, path, zones_before, zones_after, time_before_min, time_after_min, too_short}]`.
+
 **`fine_to_coarse.json`**
 - Settings.
 - `fine_to_coarse`: the coarse zone of each fine zone, indexed by fine zone id.
 - `fine_district`: the district of each fine zone.
-- `blocks`: `[CSV row, district, TNDP fine zone, fine zone it counts in here, coarse zone]` for every block.
+- `blocks`: `[CSV row, district, TNDP fine zone, fine zone it counts in here, coarse zone, flat walk min, Tobler walk min]` for every block.
 
 ## Map
 
-`stops.html` has three new layers, all off at first:
+`stops.html` has four new layers, all off at first:
 - **Coarse zones: blocks coloured by coarse zone.** Neighbouring coarse zones always get different colours (greedy colouring of the coarse graph).
 - **Coarse graph edges** (black): straight lines between medoids. The tooltip shows bus minutes and the number of fine links.
 - **Coarse zone medoids** (squares): district, population, number of fine zones, mean walk, and the farthest fine zone's time.
+- **Access walk: minutes slope adds.** Every block, coloured by Tobler − flat minutes: blue faster than flat; grey within ±0.5; orange, red and dark red for +0.5, +1, +2 and +5 min. The tooltip shows both times.
 
 The panel shows a "Coarse zones" line.
 
 ## Assumptions and limits
 
-- **Districts come from the census blocks' INEI codes,** not from polygons (see [Districts](#1-districts)).
-- **Walking speed is 5 km/h** for access times.
+- **Districts come from the census blocks' INEI codes,** not from polygons (see [Districts](#1-districts)). 6 tiny pieces are documented exceptions.
+- **Walking.** The flat walking speed is 5 km/h. The Tobler times use the GLO-30 surface model with slope from segment ends (see the caveats above).
 - **Travel times are peak bus times on the fine graph.** The zoning depends on the speed profile only through relative times, so a different profile scales every time but builds the same zones.
-- **Edge weights are medoid to medoid.** They understate trips between the far ends of two large peripheral zones (up to 41.8 min from a fine zone to its medoid).
+- **Edge weights are medoid to medoid.** They understate trips between the far ends of two large peripheral zones (up to 51.7 min from a fine zone to its medoid).
+- **Simple routes.** Erasing loops removes part of each changed route, and circular routes collapse (Simon Bolivar).

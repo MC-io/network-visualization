@@ -62,6 +62,10 @@ def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=No
         layers["coarseBlocks"] = folium.FeatureGroup(name="Coarse zones: blocks coloured by coarse zone", show=False).add_to(m)
         layers["coarseEdges"] = folium.FeatureGroup(name="Coarse graph edges (black)", show=False).add_to(m)
         layers["coarseZones"] = folium.FeatureGroup(name="Coarse zone medoids (squares)", show=False).add_to(m)
+        if blocks and "tobler_min" in blocks[0]:
+            layers["slope"] = folium.FeatureGroup(
+                name="Access walk: minutes slope adds (Tobler - flat; blue faster, red slower)", show=False
+            ).add_to(m)
     folium.LayerControl(collapsed=False).add_to(m)
 
     config = {
@@ -129,4 +133,6 @@ def _coarse_config(coarse, blocks):
         "edges": [[e["a"], e["b"], round(e["time_min"], 1), e["fine_links"]] for e in coarse["edges"]],
         # Coarse zone of each block, in the order of CONFIG.blocks
         "blockZone": [int(labels[b["home_zone"]]) for b in blocks],
+        # Walk to the nearest stop of its coarse zone, minutes: [flat, Tobler] per block, if computed
+        "blockWalk": [[round(b["flat_min"], 1), round(b["tobler_min"], 1)] for b in blocks] if "tobler_min" in blocks[0] else None,
     }

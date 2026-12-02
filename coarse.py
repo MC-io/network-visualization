@@ -100,7 +100,7 @@ def district_pieces(zones, links):
     return connected_components(graph, directed=False)[0]
 
 
-def regionalise(zones, links, times, weights, n_coarse, cap_factor):
+def regionalise(zones, links, times, weights, n_coarse, cap_factor, min_population):
     """Group fine zones into n_coarse regions by constrained agglomeration.
 
     Every fine zone starts as its own region. At each step the two regions merged are
@@ -112,13 +112,26 @@ def regionalise(zones, links, times, weights, n_coarse, cap_factor):
     when no other merge is left, smallest union first. Ties go to the pair with the
     closest medoids, then the lowest ids, so the result is deterministic.
 
-    Returns (label per fine zone, medoid fine zone per label); labels are numbered by
-    district, then by lowest fine zone id. Stops early, with a warning, if the district
-    pieces can't be merged down to n_coarse.
+    A district piece (fine zones linked within one district) with fewer than
+    min_population people can't reach that size inside its district, so it is the one
+    exception to the district rule: the agglomeration first stops at n_coarse + the number
+    of such pieces, then each is merged into the linked region of another district whose
+    medoid is closest in travel time.
+
+    Returns (label per fine zone, medoid fine zone per label, exceptions); labels are
+    numbered by district, then by lowest fine zone id. Each exception is {"coarse_zone",
+    "fine_zones", "district", "population"} for a piece merged across a boundary. Stops
+    early, with a warning, if the district pieces can't be merged down to n_coarse.
     """
     n = len(zones)
     w = np.asarray(weights, dtype=float) + TIE_WEIGHT
     cap = cap_factor * w.sum() / n_coarse
+    same = [(l["a"], l["b"]) for l in links if zones[l["a"]]["district"] == zones[l["b"]]["district"]]
+    _, piece = connected_components(
+        coo_matrix((np.ones(len(same)), ([a for a, _ in same], [b for _, b in same])), shape=(n, n)), directed=False
+    )
+    tiny_pieces = int((np.bincount(piece, weights=np.asarray(weights, dtype=float)) < min_population).sum())
+    target = n_coarse + tiny_pieces
     neighbours = collections.defaultdict(set)
     for link in links:
         a, b = link["a"], link["b"]
@@ -142,7 +155,7 @@ def regionalise(zones, links, times, weights, n_coarse, cap_factor):
 
     heap = [candidate(r, s) for r in range(n) for s in neighbours[r] if r < s]
     heapq.heapify(heap)
-    while len(members) > n_coarse and heap:
+    while len(members) > target and heap:
         _, r, s, version_r, version_s, union_cost, union_medoid = heapq.heappop(heap)
         if r not in members or s not in members or version[r] != version_r or version[s] != version_s:
             continue
@@ -154,6 +167,30 @@ def regionalise(zones, links, times, weights, n_coarse, cap_factor):
         for q in neighbours[r]:
             neighbours[q] = (neighbours[q] - {s}) | {r}
             heapq.heappush(heap, candidate(r, q))
+    # Tiny pieces: whole districts pieces left with no same-district neighbour
+    linked = collections.defaultdict(set)
+    for link in links:
+        linked[link["a"]].add(link["b"])
+        linked[link["b"]].add(link["a"])
+    exceptions = []
+    for r in sorted(r for r in members if not neighbours[r] and sum(weights[i] for i in members[r]) < min_population):
+        region_of = {i: key for key, ms in members.items() for i in ms}
+        hosts = {region_of[j] for i in members[r] for j in linked[i]} - {r}
+        if not hosts:
+            continue
+        host = min(hosts, key=lambda q: (times[medoid[r], medoid[q]], q))
+        exceptions.append(
+            {
+                "host": host,
+                "fine_zones": sorted(members[r]),
+                "district": zones[members[r][0]]["district"],
+                "population": int(round(sum(weights[i] for i in members[r]))),
+            }
+        )
+        members[host] += members.pop(r)
+        population[host] += population.pop(r)
+        m = np.array(members[host])
+        medoid[host] = int(m[int(np.argmin(times[np.ix_(m, m)] @ w[m]))])
     if len(members) > n_coarse:
         print(f"  Warning: only {len(members)} coarse zones possible (district pieces), not {n_coarse}")
 
@@ -163,7 +200,10 @@ def regionalise(zones, links, times, weights, n_coarse, cap_factor):
     for label, r in enumerate(order):
         labels[members[r]] = label
         medoids.append(medoid[r])
-    return labels, medoids
+    for exception in exceptions:
+        del exception["host"]
+        exception["coarse_zone"] = int(labels[exception["fine_zones"][0]])
+    return labels, medoids, exceptions
 
 
 def coarse_edges(labels, links, times, medoids):
@@ -208,17 +248,19 @@ def coarse_routes(routes, labels, edges):
     return out
 
 
-def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh):
+def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh, min_population):
     """Coarse zones, coarse edges and coarse routes for one n_coarse, plus the report figures.
 
-    blocks need "home_zone" and "home_walk_m" (assign_districts).
+    blocks need "home_zone" and "home_walk_m" (assign_districts). Checks that every coarse
+    zone is in one district except the documented exceptions, and that the population of
+    the blocks, summed by their own district, equals the census total of each district.
     """
     n = len(zones)
     times = travel_times(n, links)
     weights = np.zeros(n)
     for block in blocks:
         weights[block["home_zone"]] += block["population"]
-    labels, medoids = regionalise(zones, links, times, weights, n_coarse, cap_factor)
+    labels, medoids, exceptions = regionalise(zones, links, times, weights, n_coarse, cap_factor, min_population)
     meters_per_min = walk_speed_kmh * 1000 / 60
 
     coarse = []
@@ -232,6 +274,8 @@ def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh):
                 "medoid": int(medoid),
                 "district": zones[medoid]["district"],
                 "fine_zones": fine,
+                "districts": sorted({zones[i]["district"] for i in fine}),
+                "exceptions": [e for e in exceptions if e["coarse_zone"] == label],
                 "population": 0,
                 "block_rows": [],
                 "max_time_to_medoid_min": float(times[fine, medoid].max()),
@@ -243,7 +287,18 @@ def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh):
         zone["population"] += block["population"]
         zone["block_rows"].append(block["row"])
         zone["_walk_sum"] += block["population"] * block["home_walk_m"]
-        assert block["district"] == zone["district"]
+        # Only a zone that absorbed a tiny piece of another district may hold its blocks
+        assert block["district"] == zone["district"] or any(block["district"] == e["district"] for e in zone["exceptions"])
+    census, by_zone = collections.Counter(), collections.Counter()
+    for block in blocks:
+        census[block["district"]] += block["population"]
+    for zone in coarse:
+        assert len(zone["districts"]) == 1 + len({e["district"] for e in zone["exceptions"]})
+    block_of_row = {block["row"]: block for block in blocks}
+    for zone in coarse:
+        for row in zone["block_rows"]:
+            by_zone[block_of_row[row]["district"]] += block_of_row[row]["population"]
+    assert by_zone == census, "district totals by block differ from the census"
     for zone in coarse:
         walk_sum = zone.pop("_walk_sum")
         zone["mean_walk_m"] = walk_sum / zone["population"] if zone["population"] else None
@@ -251,7 +306,193 @@ def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh):
 
     edges = coarse_edges(labels, links, times, medoids)
     croutes = coarse_routes(routes, labels, edges)
-    return {"labels": labels, "medoids": medoids, "zones": coarse, "edges": edges, "routes": croutes, "times": times}
+    return {
+        "labels": labels,
+        "medoids": medoids,
+        "zones": coarse,
+        "edges": edges,
+        "routes": croutes,
+        "simple_routes": simple_routes(croutes, edges),
+        "exceptions": exceptions,
+        "times": times,
+    }
+
+
+def erase_loops(path):
+    """The path with every loop cut out: when a zone comes back, drop everything since its first visit.
+
+    The result visits each zone once and is still a walk on the same graph: the zone
+    after the cut follows the reappearing zone, as it did in the original path.
+    """
+    out, position = [], {}
+    for zone in path:
+        if zone in position:
+            for dropped in out[position[zone] + 1 :]:
+                del position[dropped]
+            del out[position[zone] + 1 :]
+        else:
+            position[zone] = len(out)
+            out.append(zone)
+    return out
+
+
+def simple_routes(croutes, edges):
+    """Each coarse route path with its loops erased, and its time on the coarse graph before and after."""
+    time_of = {}
+    for e in edges:
+        time_of[(e["a"], e["b"])] = time_of[(e["b"], e["a"])] = e["time_min"]
+    out = []
+    for route in croutes:
+        simple = erase_loops(route["path"])
+        before = sum(time_of[pair] for pair in zip(route["path"], route["path"][1:]))
+        after = sum(time_of[pair] for pair in zip(simple, simple[1:]))
+        out.append(
+            {
+                "id": route["id"],
+                "short_name": route["short_name"],
+                "long_name": route["long_name"],
+                "path": simple,
+                "zones_before": len(route["path"]),
+                "zones_after": len(simple),
+                "time_before_min": round(before, 2),
+                "time_after_min": round(after, 2),
+                "too_short": len(simple) < 2,
+            }
+        )
+    return out
+
+
+def simple_routes_summary(result):
+    """Print and return how much erasing loops changes the routes."""
+    routes = result["simple_routes"]
+    changed = [r for r in routes if r["zones_after"] < r["zones_before"]]
+    change = np.array([r["time_after_min"] - r["time_before_min"] for r in changed])
+    share = np.array([(r["time_after_min"] - r["time_before_min"]) / r["time_before_min"] for r in changed if r["time_before_min"]])
+    removed = np.array([r["zones_before"] - r["zones_after"] for r in changed])
+    short = [r for r in routes if r["too_short"]]
+    summary = {
+        "simpleRoutesChanged": len(changed),
+        "simpleZonesRemovedMedian": float(np.median(removed)) if len(changed) else 0,
+        "simpleZonesRemovedMax": int(removed.max()) if len(changed) else 0,
+        "simpleTimeChangeMedianMin": round(float(np.median(change)), 1) if len(changed) else 0,
+        "simpleTimeChangeMaxMin": round(float(change.min()), 1) if len(changed) else 0,
+        "simpleTimeChangeMedianShare": round(float(np.median(share)), 3) if len(share) else 0,
+        "simpleTimeChangeMaxShare": round(float(share.min()), 3) if len(share) else 0,
+        "simpleRoutesTooShort": [r["short_name"] for r in short],
+    }
+    s = summary
+    print(f"\nSimple routes - coarse paths with every loop cut out (no coarse zone twice):")
+    print(
+        f"  Routes changed: {len(changed)} of {len(routes)}; zones removed per changed route: median {s['simpleZonesRemovedMedian']:g}, "
+        f"max {s['simpleZonesRemovedMax']}"
+    )
+    print(
+        f"  Route time change on the coarse graph: median {s['simpleTimeChangeMedianMin']} min "
+        f"({s['simpleTimeChangeMedianShare']:.1%}), largest {s['simpleTimeChangeMaxMin']} min ({s['simpleTimeChangeMaxShare']:.1%})"
+    )
+    print(f"  Routes left with fewer than 2 coarse zones: {len(short)}" + (f" ({', '.join(map(str, s['simpleRoutesTooShort']))})" if short else ""))
+    return summary
+
+
+def exceptions_summary(result):
+    print(f"\nDistrict exceptions - district pieces under the minimum population, merged across a boundary:")
+    zones = result["zones"]
+    for e in result["exceptions"]:
+        host = zones[e["coarse_zone"]]
+        print(
+            f"  {len(e['fine_zones'])} fine zone(s) of district {e['district']} ({e['population']:,} people) "
+            f"-> coarse zone {host['id']} (district {host['district']})"
+        )
+    return {"coarseExceptions": result["exceptions"]}
+
+
+def tobler_access(result, blocks, stops, walk, flat_kmh, off_street_kmh):
+    """Tobler walking time from each block to the nearest stop of its coarse zone, next to the flat time.
+
+    Needs walk.set_tobler. A block's flat time is its walk to its nearest stop (home_walk_m)
+    at flat_kmh; that stop is always in the block's coarse zone. Its Tobler time is the
+    fastest walk to any stop of the same coarse zone, uphill and downhill as they are.
+    Sets block["flat_min"] and block["tobler_min"], and on each coarse zone
+    "mean_walk_tobler_min" (population-weighted).
+    """
+    labels = result["labels"]
+    seconds, _ = walk.tobler_to_nearest(
+        [(stop["lat"], stop["lng"]) for stop in stops],
+        [labels[stop["zone"]] for stop in stops],
+        [(block["lat"], block["lng"]) for block in blocks],
+        [labels[block["home_zone"]] for block in blocks],
+        off_street_kmh,
+    )
+    for block, time in zip(blocks, seconds):
+        block["flat_min"] = block["home_walk_m"] / (flat_kmh * 1000 / 60)
+        block["tobler_min"] = float(time) / 60
+    sums = collections.defaultdict(float)
+    for block in blocks:
+        sums[labels[block["home_zone"]]] += block["population"] * block["tobler_min"]
+    for zone in result["zones"]:
+        zone["mean_walk_tobler_min"] = sums[zone["id"]] / zone["population"] if zone["population"] else None
+    return seconds
+
+
+def _weighted_percentile(values, weights, q):
+    order = np.argsort(values)
+    values, weights = np.asarray(values)[order], np.asarray(weights, dtype=float)[order]
+    cumulative = np.cumsum(weights) - 0.5 * weights
+    return float(np.interp(q / 100 * weights.sum(), cumulative, values))
+
+
+def tobler_summary(result, blocks, walk):
+    """Print and return flat vs Tobler access times per district and the zones where slope adds most."""
+    rows = []
+    for district in sorted({b["district"] for b in blocks}):
+        members = [b for b in blocks if b["district"] == district]
+        weights = [b["population"] for b in members]
+        flat = [b["flat_min"] for b in members]
+        tobler = [b["tobler_min"] for b in members]
+        rows.append(
+            {
+                "district": district,
+                "population": int(sum(weights)),
+                "flatMedian": round(_weighted_percentile(flat, weights, 50), 1),
+                "flatP90": round(_weighted_percentile(flat, weights, 90), 1),
+                "toblerMedian": round(_weighted_percentile(tobler, weights, 50), 1),
+                "toblerP90": round(_weighted_percentile(tobler, weights, 90), 1),
+            }
+        )
+    zones = [z for z in result["zones"] if z["population"]]
+    top = sorted(zones, key=lambda z: -(z["mean_walk_tobler_min"] - z["mean_walk_min"]))[:10]
+    population = np.array([b["population"] for b in blocks])
+    flat = np.array([b["flat_min"] for b in blocks])
+    tobler = np.array([b["tobler_min"] for b in blocks])
+    summary = {
+        "toblerByDistrict": rows,
+        "toblerTopZones": [
+            {
+                "id": z["id"],
+                "district": z["district"],
+                "population": z["population"],
+                "flatMin": round(z["mean_walk_min"], 1),
+                "toblerMin": round(z["mean_walk_tobler_min"], 1),
+                "extraMin": round(z["mean_walk_tobler_min"] - z["mean_walk_min"], 1),
+            }
+            for z in top
+        ],
+        "toblerMeanFlatMin": round(float((population * flat).sum() / population.sum()), 2),
+        "toblerMeanMin": round(float((population * tobler).sum() / population.sum()), 2),
+        "walkSlopeMedian": round(float(np.median(np.abs(walk.edge_slope))), 3),
+        "walkSlopeP90": round(float(np.percentile(np.abs(walk.edge_slope), 90)), 3),
+    }
+    s = summary
+    print(f"\nAccess walk with slope (Tobler) - block to the nearest stop of its coarse zone, population-weighted:")
+    print(f"  Walk-network segments |slope|: median {s['walkSlopeMedian']:.1%}, p90 {s['walkSlopeP90']:.1%}")
+    print(f"  Mean access time: flat {s['toblerMeanFlatMin']} min, Tobler {s['toblerMeanMin']} min")
+    print(f"  {'district':8} {'people':>8}   flat median / p90   Tobler median / p90 (min)")
+    for r in rows:
+        print(f"  {r['district']:8} {r['population']:>8,}   {r['flatMedian']:>6} / {r['flatP90']:<6}     {r['toblerMedian']:>6} / {r['toblerP90']}")
+    print(f"  Coarse zones where slope adds the most (population-weighted mean, min):")
+    for z in s["toblerTopZones"]:
+        print(f"    zone {z['id']:>3} ({z['district']}, {z['population']:,} people): flat {z['flatMin']}, Tobler {z['toblerMin']} (+{z['extraMin']})")
+    return summary
 
 
 def report(result, n_coarse, total_population, quiet=False):
@@ -272,6 +513,7 @@ def report(result, n_coarse, total_population, quiet=False):
         "coarseZones": k,
         "coarsePopulation": {"min": int(population.min()), "p10": round(float(np.percentile(population, 10))), "median": round(float(np.median(population))), "max": int(population.max())},
         "coarseZonesUnder1000": int((population < 1000).sum()),
+        "coarseExceptionCount": len(result["exceptions"]),
         "coarsePopulationCv": round(float(population.std() / population.mean()), 2),
         "coarsePerDistrict": dict(sorted(per_district.items())),
         "coarseMaxToMedoidMin": {"median": round(float(np.median(far)), 1), "p90": round(float(np.percentile(far, 90)), 1), "max": round(float(far.max()), 1)},
@@ -320,7 +562,7 @@ def map_colours(n, edges):
 
 
 def save(paths, result, fine_zones, blocks, settings):
-    zones_path, graph_path, routes_path, mapping_path = paths
+    zones_path, graph_path, routes_path, simple_path, mapping_path = paths
     zones = result["zones"]
     if zones_path:
         save_json(
@@ -332,6 +574,7 @@ def save(paths, result, fine_zones, blocks, settings):
                         "max_time_to_medoid_min": round(z["max_time_to_medoid_min"], 2),
                         "mean_walk_m": None if z["mean_walk_m"] is None else round(z["mean_walk_m"], 1),
                         "mean_walk_min": None if z["mean_walk_min"] is None else round(z["mean_walk_min"], 2),
+                        "mean_walk_tobler_min": None if z.get("mean_walk_tobler_min") is None else round(z["mean_walk_tobler_min"], 2),
                     }
                     for z in zones
                 ]
@@ -344,13 +587,18 @@ def save(paths, result, fine_zones, blocks, settings):
             | {
                 "directed": False,
                 "weight": "time_min: shortest bus time in minutes between the two coarse medoids on the fine graph",
-                "nodes": [{k: z[k] for k in ("id", "lat", "lng", "medoid", "district", "population", "mean_walk_min")} for z in zones],
+                "nodes": [
+                    {k: z.get(k) for k in ("id", "lat", "lng", "medoid", "district", "districts", "population", "mean_walk_min", "mean_walk_tobler_min")}
+                    for z in zones
+                ],
                 "edges": [e | {"time_min": round(e["time_min"], 3)} for e in result["edges"]],
             },
             graph_path,
         )
     if routes_path:
         save_json(settings | {"routes": result["routes"]}, routes_path)
+    if simple_path:
+        save_json(settings | {"loops": "erased: when a coarse zone comes back, everything since its first visit is cut", "routes": result["simple_routes"]}, simple_path)
     if mapping_path:
         labels = result["labels"]
         save_json(
@@ -358,8 +606,16 @@ def save(paths, result, fine_zones, blocks, settings):
             | {
                 "fine_to_coarse": [int(label) for label in labels],
                 "fine_district": [zone["district"] for zone in fine_zones],
-                # Every block: [CSV row, district, fine zone (TNDP), fine zone it counts in here, coarse zone]
-                "blocks": [[b["row"], b["district"], b["tndp_zone"], b["home_zone"], int(labels[b["home_zone"]])] for b in blocks],
+                # Every block: [CSV row, district, fine zone (TNDP), fine zone it counts in here, coarse zone,
+                # walk minutes at the flat speed, walk minutes by Tobler]
+                "blocks": [
+                    [
+                        b["row"], b["district"], b["tndp_zone"], b["home_zone"], int(labels[b["home_zone"]]),
+                        round(b["flat_min"], 2) if "flat_min" in b else None,
+                        round(b["tobler_min"], 2) if "tobler_min" in b else None,
+                    ]
+                    for b in blocks
+                ],
             },
             mapping_path,
         )

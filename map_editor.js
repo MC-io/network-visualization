@@ -217,6 +217,18 @@
         )
         .addTo(layers.coarseZones);
     }
+    // Access walk: the minutes slope adds to each block's walk (Tobler - flat)
+    if (coarse.blockWalk) {
+      const slopeColour = (extra) =>
+        extra < -0.5 ? "#2166ac" : extra < 0.5 ? "#bbbbbb" : extra < 1 ? "#fdae61" : extra < 2 ? "#f46d43" : extra < 5 ? "#d73027" : "#67001f";
+      CONFIG.blocks.forEach(([lat, lng, population], i) => {
+        const [flat, tobler] = coarse.blockWalk[i];
+        const extra = tobler - flat;
+        L.circleMarker([lat, lng], { radius: 2.5, weight: 0, fillOpacity: 0.9, fillColor: slopeColour(extra) })
+          .bindTooltip(`Walk to a stop: flat ${flat} min, with slope ${tobler} min (${extra >= 0 ? "+" : ""}${extra.toFixed(1)}); population ${population}`)
+          .addTo(layers.slope);
+      });
+    }
   }
 
   // Graph problem zones: a wider ring around zones the graph can't fully connect
@@ -238,7 +250,7 @@
 
   // Switching a layer back on in the layer list draws it on top of everything. Restore the
   // order: blocks at the bottom, then the layers listed here from bottom to top
-  const stackOrder = ["coarseBlocks", "graphEdges", "tndpLinks", "tndpDropped", "coarseEdges", "zoneLinks", "stops", "zones", "tndpZones", "tndpCandidates", "graphProblems"];
+  const stackOrder = ["coarseBlocks", "slope", "graphEdges", "tndpLinks", "tndpDropped", "coarseEdges", "zoneLinks", "stops", "zones", "tndpZones", "tndpCandidates", "graphProblems"];
   map.on("overlayadd", (event) => {
     const added = Object.keys(layers).find((key) => layers[key] === event.layer);
     if (added === "covered" || added === "uncovered") {

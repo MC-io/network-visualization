@@ -261,7 +261,9 @@ def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
 def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
     """Coarse zones for the optimizer: reports every N in N_COARSE_COMPARE and saves N_COARSE.
 
-    Returns (summary for N_COARSE, coarse.build result with map colours).
+    For N_COARSE it also reports the district exceptions and the simple (loop-free)
+    routes, and, with DEM set, the Tobler access times. Returns (summary for N_COARSE,
+    coarse.build result with map colours).
     """
     import coarse
 
@@ -273,20 +275,33 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
 
     results = {}
     for n in dict.fromkeys(list(args.n_coarse_compare) + [args.n_coarse]):
-        results[n] = coarse.build(zones, links, routes, blocks, n, args.coarse_pop_cap, args.walk_speed_kmh)
+        results[n] = coarse.build(zones, links, routes, blocks, n, args.coarse_pop_cap, args.walk_speed_kmh, args.coarse_min_pop)
         figures = coarse.report(results[n], n, total_population)
         if n == args.n_coarse:
             summary |= figures | {"nCoarse": n}
     result = results[args.n_coarse]
+    summary |= coarse.exceptions_summary(result)
+    summary |= coarse.simple_routes_summary(result)
+
+    if args.dem:
+        import dem
+        from streets import tobler_kmh
+
+        elevation = dem.Elevation(dem.download(args.dem, args.metro_box_corners))
+        walk.set_tobler(elevation(np.column_stack((walk.lat, walk.lng))))
+        coarse.tobler_access(result, blocks, stops, walk, args.walk_speed_kmh, float(tobler_kmh(0)))
+        summary |= coarse.tobler_summary(result, blocks, walk)
 
     coarse_settings = settings | {
         "n_coarse": args.n_coarse,
         "coarse_pop_cap": args.coarse_pop_cap,
         "walk_speed_kmh": args.walk_speed_kmh,
+        "coarse_min_pop": args.coarse_min_pop,
+        "tobler": "v = 6 exp(-3.5 |s + 0.05|) km/h on each walk segment, s = rise / length from Copernicus GLO-30" if args.dem else None,
         "districts": "INEI district code (UBIGEO) of each census block; a fine zone takes its blocks' main district",
         "method": "constrained agglomeration: linked, same-district regions merged by least p-median travel-time cost, population cap",
     }
-    paths = (args.zones_coarse, args.graph_coarse, args.routes_coarse, args.fine_to_coarse)
+    paths = (args.zones_coarse, args.graph_coarse, args.routes_coarse, args.routes_coarse_simple, args.fine_to_coarse)
     coarse.save(paths, result, zones, blocks, coarse_settings)
     for path in paths:
         if path:
@@ -335,7 +350,9 @@ def load_settings(path):
         except ValueError:
             raise ValueError(f"{path}: invalid {key}={text!r}") from None
 
-    return SimpleNamespace(**{key.lower(): value(key) for key in SETTINGS})
+    args = SimpleNamespace(**{key.lower(): value(key) for key in SETTINGS})
+    args.metro_box_corners = (tuple(args.metro_box[:2]), tuple(args.metro_box[2:])) if args.metro_box else None
+    return args
 
 
 def _number(text, _):
@@ -404,10 +421,13 @@ SETTINGS = {
     "N_COARSE": (_int, "0"),
     "N_COARSE_COMPARE": (_int_list, ""),
     "COARSE_POP_CAP": (_number, "2"),
+    "COARSE_MIN_POP": (_number, "1000"),
+    "DEM": (_path, ""),
     "WALK_SPEED_KMH": (_number, "5"),
     "ZONES_COARSE": (_path, ""),
     "GRAPH_COARSE": (_path, ""),
     "ROUTES_COARSE": (_path, ""),
+    "ROUTES_COARSE_SIMPLE": (_path, ""),
     "FINE_TO_COARSE": (_path, ""),
     "ZONES_TNDP": (_path, ""),
     "GRAPH_TNDP": (_path, ""),

@@ -13,7 +13,7 @@ There are two sets of outputs:
 
 ## Commands
 
-Python 3.13, plain scripts with no package, build step, linter or test suite. Dependencies: `requests` (download only), `folium`, `numpy`, `scipy` and `osmnx` (2.x, for the street network; it brings `networkx`, `geopandas` and `shapely`).
+Python 3.13, plain scripts with no package, build step, linter or test suite. Dependencies: `requests` (download only), `folium`, `numpy`, `scipy`, `osmnx` (2.x, for the street network; it brings `networkx`, `geopandas` and `shapely`) and `rasterio` (reads the DEM tiles).
 
 ```
 # 1. Download API responses once (resumable: skips ids already saved)
@@ -26,12 +26,15 @@ python download.py <ids_url> <stops_url> [--out data] [--workers 10]
 #    settings come from .env next to the script, or from another .env-style file
 python build_stops.py [settings.env]
 
+# Optional: download the Copernicus DEM tiles for DEM (build_stops.py also does it when missing)
+python dem.py [settings.env]
+
 # 3. Serve the map and save hand-added stops to new_stops.json
 python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # open http://localhost:8000
 ```
 
 `build_stops.py` settings live in `.env`, which documents each key.
-- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, WALK_STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, MAX_LINK_M, TRIM_MAX_SLOWDOWN, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`, and for the coarse step `N_COARSE, N_COARSE_COMPARE, COARSE_POP_CAP, WALK_SPEED_KMH, ZONES_COARSE, GRAPH_COARSE, ROUTES_COARSE, FINE_TO_COARSE`.
+- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, WALK_STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, MAX_LINK_M, TRIM_MAX_SLOWDOWN, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`, and for the coarse step `N_COARSE, N_COARSE_COMPARE, COARSE_POP_CAP, COARSE_MIN_POP, WALK_SPEED_KMH, DEM, ZONES_COARSE, GRAPH_COARSE, ROUTES_COARSE, ROUTES_COARSE_SIMPLE, FINE_TO_COARSE`.
 - An empty path turns that step off, and relative paths resolve against the `.env` file's folder.
 - Unknown keys or bad values stop the run with an error.
 - The parsing is in `build_stops.load_settings` (with the `SETTINGS` table of parsers and defaults) and `env_file.read_env`, with no python-dotenv dependency.
@@ -62,7 +65,8 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - `LLAVE_MZS` was meant as the unique key, but Excel mangled most values into scientific notation.
   - So `blocks.load_blocks` gives each block `"row"`, its 0-based data row, which is the block key in `block_rows`.
   - `UBIGEO` is the block's INEI district code (Excel dropped the leading zero); `load_blocks` gives it as `"district"`, e.g. `"040104"`.
-- `zones_coarse.json`: settings plus `zones: [{"id", "lat", "lng", "medoid" (fine zone id), "district", "fine_zones", "population", "block_rows", "max_time_to_medoid_min", "mean_walk_m", "mean_walk_min"}]`. `graph_coarse.json`: `nodes`, `edges: [{"a", "b", "time_min", "fine_links"}]`. `routes_existing_coarse.json`: `routes: [{"id", "short_name", "long_name", "zones", "path", "non_adjacent_pairs", "revisited_zones"}]`. `fine_to_coarse.json`: `fine_to_coarse`, `fine_district`, and `blocks: [[row, district, TNDP fine zone, fine zone it counts in, coarse zone]]`.
+- `zones_coarse.json`: settings plus `zones: [{"id", "lat", "lng", "medoid" (fine zone id), "district" (main), "districts", "exceptions", "fine_zones", "population", "block_rows", "max_time_to_medoid_min", "mean_walk_m", "mean_walk_min" (flat), "mean_walk_tobler_min"}]`. `graph_coarse.json`: `nodes`, `edges: [{"a", "b", "time_min", "fine_links"}]`. `routes_existing_coarse.json`: `routes: [{"id", "short_name", "long_name", "zones", "path", "non_adjacent_pairs", "revisited_zones"}]` (true walks). `routes_existing_coarse_simple.json`: `routes: [{"id", "short_name", "long_name", "path", "zones_before", "zones_after", "time_before_min", "time_after_min", "too_short"}]` (loops erased). `fine_to_coarse.json`: `fine_to_coarse`, `fine_district`, and `blocks: [[row, district, TNDP fine zone, fine zone it counts in, coarse zone, flat walk min, Tobler walk min]]`.
+- `data/dem/` (the `DEM` folder, git-ignored) holds Copernicus GLO-30 tiles, e.g. `Copernicus_DSM_COG_10_S17_00_W072_00_DEM.tif`, from the public bucket `copernicus-dem-30m.s3.amazonaws.com`.
 - `new_stops.json` holds the hand-added stops: `[{"id", "lat", "lng", "created"}]`.
 
 ## Architecture
@@ -98,7 +102,7 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 - The factor is calibrated on the **existing routes**, not the whole network (`tndp.calibrate_speed`, the user's choice): the routes inside the box must average the PMUS speed (`BUS_SPEEDS_KMH`), as length along their route lines / time on their link paths. So `build_tndp` finds links and route paths at free flow, calibrates, then rescales every `time_min` and prints the link and route reports. Uniform scaling doesn't change which paths are fastest.
 - The graph is undirected; `length` and `time` are symmetric scipy CSR matrices (min per node pair).
 - **Points are placed on the nearest street, not the nearest node** (`locate`, from samples every 10 m along each street). Routing methods (`between`, `walk_to_nearest`) insert the points as extra nodes on their street segment (`_with_points`). Nearest-node snapping was tried first and was wrong: simplified-graph nodes can be ~500 m apart along avenues, so links got dropped and zones cut off.
-- Shortest paths use `scipy.sparse.csgraph.dijkstra`, not networkx.
+- Shortest paths use `scipy.sparse.csgraph.dijkstra`, not networkx. `_point_graph` builds the directed graph with inserted points from per-segment forward/backward weights; `_with_points` is its symmetric case (lengths or bus times).
 
 **TNDP (`tndp.py`, driven by `build_stops.build_tndp`)**
 - `candidate_nodes`: blocks farther than `COVERAGE` **on foot** from every official stop (an explicit uncovered mask; the straight-line choice is still computed, only for the comparison) are clustered by complete linkage at the threshold. Groups with more than `MIN_POP` people get a candidate at the population-weighted medoid, placed on its street.
@@ -112,7 +116,9 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 **Coarse zoning (`coarse.py`, driven by `build_stops.build_coarse` at the end of `build_tndp` when `N_COARSE` > 0)**
 - Districts come from the blocks' INEI `UBIGEO`, not polygons: the only scriptable INEI polygons (`juaneladio/peru-geojson`, simplified) put 13% of blocks in the wrong district. A fine zone takes its blocks' main district (`assign_districts`); blocks of another district are re-homed to the nearest-on-foot fine zone of their own district (`home_zone`, `home_walk_m`), so district totals add up exactly (asserted).
 - `regionalise`: deterministic agglomeration. Only linked (`graph_tndp` edges), same-district regions merge; the pair with the least increase in population x travel time to the region medoid (p-median) goes first; merges over `COARSE_POP_CAP` x mean population wait until nothing else is left; ties by medoid time, then ids. No scikit-learn/spopt (not installed, and they don't fit travel time + population weights).
-- Every N in `N_COARSE_COMPARE` is built and reported; only `N_COARSE` is saved and drawn. Coarse route `path` sequences are walks on the coarse graph; most route revisits come from district boundaries along avenues.
+- District pieces under `COARSE_MIN_POP` people are the one exception to the district rule: `regionalise` agglomerates to `N_COARSE` + their number, then merges each into the linked coarse zone of another district with the closest medoid (zone `exceptions`, `districts`). `build` asserts that blocks sit in their own district's zone except via an exception, and that block populations summed by district equal the census totals.
+- Every N in `N_COARSE_COMPARE` is built and reported; only `N_COARSE` is saved and drawn. Coarse route `path` sequences are walks on the coarse graph; most route revisits come from district boundaries along avenues. `erase_loops` makes the simple routes (chronological loop erasure; circular routes collapse to 1 zone and are reported as `too_short`).
+- Tobler access (only with `DEM`, only for `N_COARSE`): `dem.Elevation` gives walk nodes an elevation; `StreetGraph.set_tobler` makes directed walk times (slope from segment end nodes, both directions); `tobler_to_nearest` runs one reversed multi-source Dijkstra per coarse zone, block to the nearest stop of its own coarse zone. Flat time stays `home_walk_m` at `WALK_SPEED_KMH`.
 
 **Coverage and demand use the real stop positions, never zone points**
 - Moving stops to zone points would wrongly uncover blocks, and the result would depend on the threshold.
@@ -136,7 +142,7 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - with `GRAPH` set: `edges` as `[from, to, meanDistanceM, routeCount]`, plus `noEdgeZones` and `cutOffZones` (from `zone["graph"]`, set by `graph_summary`). They are drawn as straight arrows between zone points (arrowhead mid-edge, shifted right of travel so the two directions separate) and as rings around the problem zones;
   - `zoneNewStopIds`, `coverageM` and the API path;
   - with `STREETS` set, `tndp` (`zones`, `links`, `dropped` from `map_stops._tndp_config`), drawn as the TNDP layers (all but the candidates start hidden). Blocks then also carry their TNDP zone and walk distance, for their tooltips;
-  - with `N_COARSE` set, `coarse` (`map_stops._coarse_config`: zones with a colour from `coarse.map_colours`, edges, and each block's coarse zone), drawn as three hidden layers: blocks coloured by coarse zone, coarse edges, medoid squares;
+  - with `N_COARSE` set, `coarse` (`map_stops._coarse_config`: zones with a colour from `coarse.map_colours`, edges, each block's coarse zone, and with `DEM` each block's flat and Tobler walk), drawn as hidden layers: blocks coloured by coarse zone, coarse edges, medoid squares, and blocks coloured by the minutes slope adds;
   - `summary`, the build figures from `zone_summary` + `assign_demand` + `graph_summary` (+ `metroBox`), shown at the top of the panel.
 - `CONFIG` is JSON written into the page, followed by the JS file's contents, via the `_Script` `MacroElement`, so it runs after the map objects exist.
 - Because the JS is embedded at build time, edits to `map_editor.js` need a rebuild of `stops.html`.

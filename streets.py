@@ -325,6 +325,34 @@ class StreetGraph:
                     result[(a, b)] = float(row[n + b])
         return [result[pair] for pair in pairs]
 
+    def walk_times_to(self, destinations, origins, origins_of, off_street_kmh, chunk=16):
+        """Walking time with slope and walking distance from origin points to each destination point.
+
+        Needs set_tobler. origins_of[d] lists the indices of the origins wanted for
+        destination d. Both measures include the straight legs between each point and its
+        path; on those legs Tobler time uses off_street_kmh. Returns (seconds, meters), each
+        a dict d -> array in the order of origins_of[d].
+        """
+        n, dn = len(self), len(destinations)
+        located = self.locate(list(destinations) + list(origins))
+        k = len(located.edge)
+        # Reversed, so one search from a destination gives every origin's time to it
+        tobler = self._point_graph(
+            self.walk_forward, self.walk_backward, self.walk_time, located, located.distance_m / (off_street_kmh / 3.6)
+        ).T.tocsr()
+        length = self._with_points("length", located, pendant=True)
+        seconds, meters = {}, {}
+        wanted = [d for d in range(dn) if len(origins_of.get(d, ()))]
+        for start in range(0, len(wanted), chunk):
+            part = wanted[start : start + chunk]
+            indices = n + k + np.array(part)
+            times = dijkstra(tobler, directed=True, indices=indices)
+            distances = dijkstra(length, directed=False, indices=indices)
+            for row, d in enumerate(part):
+                ends = n + k + dn + np.asarray(origins_of[d])
+                seconds[d], meters[d] = times[row, ends], distances[row, ends]
+        return seconds, meters
+
     def tobler_to_nearest(self, sources, source_group, targets, target_group, off_street_kmh):
         """Tobler walking time in seconds from each target point to the nearest source point of its group.
 

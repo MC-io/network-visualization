@@ -480,7 +480,8 @@ def simple_routes_summary(simple, label="Simple routes"):
     )
     pl = s["simplePieceLength"]
     print(f"  Simple route length in coarse zones: min {pl['min']}, median {pl['median']}, max {pl['max']}")
-    print(f"  Routes left with fewer than 2 coarse zones: {len(short)}" + (f" ({', '.join(map(str, s['simpleRoutesTooShort']))})" if short else ""))
+    names = ", ".join(str(name).encode("ascii", "replace").decode() for name in s["simpleRoutesTooShort"])
+    print(f"  Routes left with fewer than 2 coarse zones: {len(short)}" + (f" ({names})" if short else ""))
     return summary
 
 
@@ -596,6 +597,126 @@ def walk_links_summary(links, zones, elevation_of):
             f"    {x['slow'][0]:>3} -> {x['slow'][1]:<3} {x['slow_min']:>6} vs {x['fast_min']:>6} back "
             f"(rise {x['rise_m']:+.0f} m, {'/'.join(x['districts'])})"
         )
+    return summary
+
+
+def final_routes(result, threshold):
+    """Routes for evaluating today's network: one simple route per line, or all its directions if they differ.
+
+    A line whose directions overlap less than threshold (see directions) keeps every
+    direction, each simplified; any other line keeps its bidirectional route.
+    """
+    keep_all = {line["line"] for line in result["lines"] if line["overlap"] is not None and line["overlap"] < threshold}
+    chosen = {line["chosen"] for line in result["lines"]}
+    selected = [r for r in result["routes"] if (r["line"] in keep_all) or (r["id"] in chosen)]
+    final = simple_routes(selected, result["edges"], result["medoids"], result["times"])
+    final["lines_with_both_directions"] = sorted(keep_all)
+    return final
+
+
+def final_routes_summary(final, threshold):
+    originals, pieces = final["routes"], final["pieces"]
+    lengths = np.array([len(p["path"]) for p in pieces])
+    fine = sum(r["fine_time_min"] for r in originals)
+    kept = sum(r["time_kept_min"] for r in originals)
+    share = np.array([r["share_of_fine_time"] for r in originals])
+    low = sorted((r for r in originals if r["share_of_fine_time"] < 0.7), key=lambda r: r["share_of_fine_time"])
+    summary = {
+        "finalLinesBothDirections": len(final["lines_with_both_directions"]),
+        "finalDirections": len(originals),
+        "finalRoutes": len(pieces),
+        "finalRouteLength": {"min": int(lengths.min()), "median": float(np.median(lengths)), "max": int(lengths.max())},
+        "finalShareOfFineTotal": round(kept / fine, 4),
+        "finalShareOfFine": {p: round(float(np.percentile(share, q)), 4) for p, q in (("min", 0), ("p10", 10), ("median", 50), ("max", 100))},
+        "finalRoutesKeeping90OfFine": int((share >= 0.9).sum()),
+        "finalRoutesUnder70OfFine": [{"id": r["id"], "short_name": r["short_name"], "share": r["share_of_fine_time"]} for r in low],
+    }
+    s = summary
+    print(f"\nFinal routes for today's network - one simple route per line; both directions where they overlap under {threshold:.0%}:")
+    print(
+        f"  Lines keeping both directions: {s['finalLinesBothDirections']}; directions used: {len(originals)}; "
+        f"routes after simplifying: {len(pieces)}"
+    )
+    print(f"  Route length in coarse zones: min {lengths.min()}, median {np.median(lengths):g}, max {lengths.max()}")
+    f = s["finalShareOfFine"]
+    print(
+        f"  Route time vs the fine-level time: {s['finalShareOfFineTotal']:.1%} in total; per direction min {f['min']:.1%}, "
+        f"p10 {f['p10']:.1%}, median {f['median']:.1%}, max {f['max']:.1%}; keeping >= 90%: {s['finalRoutesKeeping90OfFine']} of {len(share)}"
+    )
+    print(f"  Keeping under 70% of their fine-level time: {len(low)}")
+    for r in low:
+        name = str(r["short_name"]).encode("ascii", "replace").decode()  # the console is cp1252
+        print(f"    {name} ({r['id']}): {r['share_of_fine_time']:.1%}")
+    return summary
+
+
+def block_walk_links(result, blocks, walk, flat_kmh, off_street_kmh):
+    """Add to every walk link (A -> B) the walk from where A's people live to B's centre.
+
+    For each block of A: the Tobler walking time and the walking distance to B's centre
+    on the walk network (walk.walk_times_to). Per link, population-weighted: the mean
+    Tobler minutes, the mean flat minutes (distance at flat_kmh), and the share of A's
+    population within 10 and 15 Tobler minutes of B's centre.
+    """
+    labels = result["labels"]
+    zones = result["zones"]
+    blocks_of = collections.defaultdict(list)
+    for index, block in enumerate(blocks):
+        blocks_of[int(labels[block["home_zone"]])].append(index)
+    origins_of = collections.defaultdict(list)
+    for link in result["walk_links"]:
+        origins_of[link["to"]].extend(blocks_of[link["from"]])
+    origins_of = {d: sorted(set(o)) for d, o in origins_of.items()}
+    seconds, meters = walk.walk_times_to(
+        [(z["lat"], z["lng"]) for z in zones], [(b["lat"], b["lng"]) for b in blocks], origins_of, off_street_kmh
+    )
+    position = {d: {o: i for i, o in enumerate(origins)} for d, origins in origins_of.items()}
+    meters_per_min = flat_kmh * 1000 / 60
+    for link in result["walk_links"]:
+        a, b = link["from"], link["to"]
+        rows = [position[b][o] for o in blocks_of[a]]
+        population = np.array([blocks[o]["population"] for o in blocks_of[a]], dtype=float)
+        tobler = seconds[b][rows] / 60
+        flat = meters[b][rows] / meters_per_min
+        total = population.sum()
+        link |= {
+            "blocks_minutes_tobler": round(float((population * tobler).sum() / total), 2),
+            "blocks_minutes_flat": round(float((population * flat).sum() / total), 2),
+            "blocks_share_within_10_min": round(float(population[tobler <= 10].sum() / total), 4),
+            "blocks_share_within_15_min": round(float(population[tobler <= 15].sum() / total), 4),
+        }
+
+
+def block_walk_links_summary(links):
+    centre = np.array([l["minutes_tobler"] for l in links])
+    blocks_ = np.array([l["blocks_minutes_tobler"] for l in links])
+    flat = np.array([l["blocks_minutes_flat"] for l in links])
+    within15 = np.array([l["blocks_share_within_15_min"] for l in links])
+    within10 = np.array([l["blocks_share_within_10_min"] for l in links])
+
+    def pct(values):
+        return {p: round(float(np.percentile(values, q)), 1) for p, q in (("min", 0), ("p10", 10), ("median", 50), ("p90", 90), ("max", 100))}
+
+    summary = {
+        "blockWalkCentreMin": pct(centre),
+        "blockWalkToblerMin": pct(blocks_),
+        "blockWalkFlatMin": pct(flat),
+        "blockWalkRatioMedian": round(float(np.median(blocks_ / centre)), 3),
+        "blockWalkShorterThanCentre": int((blocks_ < centre).sum()),
+        "blockWalkLinks25Within15": int((within15 >= 0.25).sum()),
+        "blockWalkLinks25Within10": int((within10 >= 0.25).sum()),
+        "blockWalkShareWithin15Median": round(float(np.median(within15)), 3),
+    }
+    s = summary
+    print(f"\nWalking from where people live - blocks of A to the centre of B, population-weighted, every link A -> B:")
+    for name, key in (("Centre to centre (Tobler)", "blockWalkCentreMin"), ("Blocks to centre (Tobler)", "blockWalkToblerMin"), ("Blocks to centre (flat)", "blockWalkFlatMin")):
+        v = s[key]
+        print(f"  {name:26} min {v['min']}, p10 {v['p10']}, median {v['median']}, p90 {v['p90']}, max {v['max']}")
+    print(f"  Blocks / centre-to-centre time: median {s['blockWalkRatioMedian']}; shorter than centre to centre: {s['blockWalkShorterThanCentre']} of {len(links)} links")
+    print(
+        f"  Links with >= 25% of A's population within 15 min of B's centre: {s['blockWalkLinks25Within15']} of {len(links)} "
+        f"(within 10 min: {s['blockWalkLinks25Within10']}); median share within 15 min: {s['blockWalkShareWithin15Median']:.1%}"
+    )
     return summary
 
 
@@ -774,7 +895,7 @@ SIMPLE_RULE = (
 
 
 def save(paths, result, fine_zones, blocks, settings):
-    zones_path, graph_path, routes_path, simple_path, bidir_path, walk_path, mapping_path = paths
+    zones_path, graph_path, routes_path, simple_path, bidir_path, final_path, walk_path, mapping_path = paths
     zones = result["zones"]
     if zones_path:
         save_json(
@@ -823,12 +944,26 @@ def save(paths, result, fine_zones, blocks, settings):
             },
             bidir_path,
         )
+    if final_path and "final" in result:
+        save_json(
+            settings
+            | {
+                "rule": "one route per line from the bidirectional routes; lines whose directions overlap under "
+                "direction_overlap_min keep every direction; all simplified as in the simple routes",
+                "lines_with_both_directions": result["final"]["lines_with_both_directions"],
+                "routes": result["final"]["pieces"],
+                "originals": result["final"]["routes"],
+            },
+            final_path,
+        )
     if walk_path and "walk_links" in result:
         save_json(
             settings
             | {
                 "walk": "centre to centre of linked coarse zones on the OSM walk network; minutes_tobler with slope (Copernicus GLO-30), "
-                "minutes_flat = distance_m at walk_speed_kmh; not capped",
+                "minutes_flat = distance_m at walk_speed_kmh; not capped. blocks_*: from the blocks of 'from' to the centre of 'to', "
+                "population-weighted means (Tobler, and flat at walk_speed_kmh) and the share of the population within 10 and 15 "
+                "Tobler minutes",
                 "links": result["walk_links"],
             },
             walk_path,

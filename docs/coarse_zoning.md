@@ -11,7 +11,8 @@ This step groups the fine zones into a coarse layer of about 100–150 zones for
 | `routes_existing_coarse.json` | Each existing route as a sequence of coarse zones (true walks, for evaluating today's network) |
 | `routes_existing_coarse_simple.json` | The same routes made simple (no coarse zone twice in a route): short detours removed, longer loops split into routes of their own |
 | `routes_existing_coarse_bidir.json` | One simple route per line, from its direction with the most coarse zones, plus each line's directions and their overlap |
-| `walk_links_coarse.json` | Walking time between the centres of every two linked coarse zones, both ways, with slope and flat |
+| `routes_existing_coarse_final.json` | **Today's network for the optimizer:** the bidirectional routes, with both directions kept for the 19 lines whose directions differ |
+| `walk_links_coarse.json` | Walking between every two linked coarse zones, both ways, with slope and flat: centre to centre, and from where the people of one zone live to the other's centre |
 | `fine_to_coarse.json` | Fine zone → coarse zone, and every census block → fine zone → coarse zone, with its walk times |
 | `stops.html` | Four new layers (see [Map](#map)) |
 | `dem.py` | Downloads the Copernicus DEM tiles and samples elevations |
@@ -37,7 +38,7 @@ The DEM tiles are downloaded the first time, by the build or by `python dem.py [
 | `WALK_SPEED_KMH` | `5` | Flat walking speed for the access times |
 | `DEM` | (off) | Folder of Copernicus DEM GLO-30 tiles, git-ignored. Set it to also get Tobler walking times |
 | `DIRECTION_OVERLAP_MIN` | `0.7` | Lines whose directions share less than this of their coarse zones are flagged |
-| `ZONES_COARSE`, `GRAPH_COARSE`, `ROUTES_COARSE`, `ROUTES_COARSE_SIMPLE`, `ROUTES_COARSE_BIDIR`, `WALK_LINKS_COARSE`, `FINE_TO_COARSE` | (off) | Output paths (the walking links need `DEM`) |
+| `ZONES_COARSE`, `GRAPH_COARSE`, `ROUTES_COARSE`, `ROUTES_COARSE_SIMPLE`, `ROUTES_COARSE_BIDIR`, `ROUTES_COARSE_FINAL`, `WALK_LINKS_COARSE`, `FINE_TO_COARSE` | (off) | Output paths (the walking links need `DEM`) |
 
 ## 1. Districts
 
@@ -329,7 +330,48 @@ Slope changes medians little; it mostly lengthens the long walks (90th percentil
 | A (C5 - EtraBus) | 2 | 67% |
 | Miguel Grau | 2 | 67% |
 
-For these, the bidirectional route serves only part of what the other direction covers. Using both directions (from the simple file) is the safer choice.
+For these, the bidirectional route serves only part of what the other direction covers, so the final routes keep both directions.
+
+### Routes for today's network
+
+**Today's network is evaluated with the simplified routes, not the true coarse walks.**
+- The true coarse walks overstate route time by **1.22×** against the routes' fine-level time (38,874 against 31,878 min over all 241 directions).
+- The excess is the 347 A→B→A bounces. On the coarse graph each one is a return trip between two zone centres, while the bus just drives along the avenue between the two zones (see [Simple routes](#simple-routes)).
+- Simplified, the routes come within a few percent of their fine-level time in total.
+
+**`routes_existing_coarse_final.json`** is the set to use:
+- one simple route per line, taken from the bidirectional routes;
+- except the **19 lines whose directions overlap under 70%**, which keep every direction (43 directions, including the 3- and 4-entry lines A (C6 - Unión Grau), S: Terminal Terrestre and Los Canarios), each simplified.
+
+The file has the same `routes` and `originals` as the simple file, plus `lines_with_both_directions`.
+
+| | |
+|---|---|
+| Directions used | 150 (107 lines with one route + 43 directions of the 19 lines) |
+| Routes after simplifying | **153** (3 de octubre: A splits into 3, Simon Bolivar into 2) |
+| Route length (coarse zones) | min 3, median 12, max 23 |
+| Route time vs fine-level time, total | **102.5%** |
+| Route time vs fine-level time, per direction | min 49.9%, p10 76.3%, median 103.3%, max 174.2%; **111 of 150** keep ≥ 90% |
+
+Some routes keep more than 100% of their fine-level time. That is because coarse edge times run medoid to medoid, which overstates even a straight pass through a large zone.
+
+**11 directions keep under 70% of their fine-level time.** Removing their short detours cuts out real route, typically an out-and-back spur folded up by the detour rule:
+
+| Route | Id | Fine time kept | Detours removed |
+|---|---|---:|---:|
+| P | 21427590 | 49.9% | 4 |
+| Gráficos: A | 17518939 | 54.1% | 1 |
+| Gráficos | 17664646 | 54.1% | 1 |
+| 7A: Villa Ecológica | 17608042 | 54.7% | 2 |
+| B | 17636304 | 58.1% | 1 |
+| Tahuaycani | 17688057 | 62.0% | 2 |
+| Sachaca - 7 de Junio | 17658187 | 64.0% | 1 |
+| Alto Selva Alegre: A | 17664775 | 64.0% | 1 |
+| B: Alto Libertad | 17678105 | 64.8% | 2 |
+| A: Alto Libertad | 17687970 | 65.5% | 2 |
+| D | 17633924 | 66.7% | 1 |
+
+For these, the coarse route doesn't reach the end of the spur. If their service there matters, use the true walk from `routes_existing_coarse.json`.
 
 ## 8. Walking links between coarse zones
 
@@ -367,6 +409,25 @@ The times are **not capped**; the optimizer decides which walking legs are allow
 
 Coarse zone 104 (district 040124) is in 4 of the top 5: a large peripheral zone whose links to its neighbours are long walks of over 100 min. In the table's walks under an hour, the uphill direction takes 23–35% longer than the way back; over all links under an hour, the largest ratio is 1.41.
 
+### From where people live
+
+Centre to centre understates how far people actually live from the neighbouring zone's stop. So every link A → B also has, for the **blocks of A** (where A's people live), the walk to **B's centre** (its stop):
+- **The walk.** Straight from the block to its nearest path, along the walk network, to B's centre. The straight leg is at Tobler's flat speed (`StreetGraph.walk_times_to`: one search per coarse zone centre, on the reversed Tobler graph and on the length graph).
+- **`blocks_minutes_tobler`:** the population-weighted mean Tobler time.
+- **`blocks_minutes_flat`:** the population-weighted mean walking distance at 5 km/h.
+- **`blocks_share_within_10_min`, `blocks_share_within_15_min`:** the share of A's population within 10 and 15 Tobler minutes of B's centre.
+
+These fields sit next to the centre-to-centre ones. As a check, the same computation from A's centre instead of its blocks reproduces the centre-to-centre times (largest difference 0.005 min, from rounding).
+
+| Minutes, over the 586 links | min | p10 | median | p90 | max |
+|---|---:|---:|---:|---:|---:|
+| Centre to centre (Tobler) | 5.8 | 12.0 | 21.3 | 41.3 | 154.6 |
+| Blocks of A to centre of B (Tobler) | 6.4 | 14.3 | 22.9 | 43.1 | 150.6 |
+| Blocks of A to centre of B (flat) | 7.0 | 13.8 | 22.1 | 41.4 | 141.8 |
+
+- **Blocks are a little farther than centres.** From where people live, the walk is a median 1.08 times the centre-to-centre time. It is shorter on 152 of the 586 links: there, A's people live on average closer to B's centre than A's own centre is.
+- **188 of the 586 links have at least 25% of A's population within 15 min of B's centre;** 29 have that within 10 min. The share within 15 min is a median 7.4%, p75 32%, p90 59%, and some of A's population is within 15 min on 394 links.
+
 ## Output formats
 
 **`zones_coarse.json`**
@@ -394,9 +455,13 @@ Coarse zone 104 (district 040124) is in 4 of the top 5: a large peripheral zone 
 - `lines: [{line, short_name, directions, overlap, chosen}]`.
 - `routes` and `originals` as in the simple file.
 
+**`routes_existing_coarse_final.json`**
+- Settings, `rule`, `lines_with_both_directions`.
+- `routes` and `originals` as in the simple file.
+
 **`walk_links_coarse.json`**
 - Settings, `walk`.
-- `links: [{from, to, minutes_tobler, minutes_flat, distance_m}]`, both directions of every coarse edge.
+- `links: [{from, to, minutes_tobler, minutes_flat, distance_m, blocks_minutes_tobler, blocks_minutes_flat, blocks_share_within_10_min, blocks_share_within_15_min}]`, both directions of every coarse edge. The `blocks_*` fields are from the blocks of `from` to the centre of `to`.
 
 **`fine_to_coarse.json`**
 - Settings.
@@ -422,4 +487,5 @@ The panel shows a "Coarse zones" line.
 - **Edge weights are medoid to medoid.** They understate trips between the far ends of two large peripheral zones (up to 51.7 min from a fine zone to its medoid).
 - **Simple routes.** Removing short detours drops their zones from the route, which is real route lost when a detour is an out-and-back spur. Longer loops and circular routes are kept as split routes.
 - **Bidirectional routes** keep one direction per line. 19 lines have directions that differ a lot (under 70% overlap).
-- **Walking links** go centre to centre. They don't capture shorter walks between the near edges of two neighbouring zones.
+- **Walking links** end at the other zone's centre (its medoid stop), not at its nearest stop. A walk to another stop of the neighbouring zone could be shorter.
+- **Today's network** is evaluated with the simplified routes (`routes_existing_coarse_final.json`). 11 directions lose more than 30% of their fine-level time there.

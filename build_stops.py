@@ -288,6 +288,8 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
     )
     summary |= coarse.directions_summary(result["lines"], args.direction_overlap_min)
     summary |= {f"bidir{k[0].upper()}{k[1:]}": v for k, v in coarse.simple_routes_summary(result["bidir"], "Bidirectional routes").items()}
+    result["final"] = coarse.final_routes(result, args.direction_overlap_min)
+    summary |= coarse.final_routes_summary(result["final"], args.direction_overlap_min)
 
     if args.dem:
         import dem
@@ -300,6 +302,8 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
         result["walk_links"] = coarse.walk_links(result, walk, args.walk_speed_kmh)
         centres = elevation([(z["lat"], z["lng"]) for z in result["zones"]])
         summary |= coarse.walk_links_summary(result["walk_links"], result["zones"], centres)
+        coarse.block_walk_links(result, blocks, walk, args.walk_speed_kmh, float(tobler_kmh(0)))
+        summary |= coarse.block_walk_links_summary(result["walk_links"])
 
     coarse_settings = settings | {
         "n_coarse": args.n_coarse,
@@ -316,6 +320,7 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
         args.routes_coarse,
         args.routes_coarse_simple,
         args.routes_coarse_bidir,
+        args.routes_coarse_final,
         args.walk_links_coarse,
         args.fine_to_coarse,
     )
@@ -446,6 +451,7 @@ SETTINGS = {
     "ROUTES_COARSE": (_path, ""),
     "ROUTES_COARSE_SIMPLE": (_path, ""),
     "ROUTES_COARSE_BIDIR": (_path, ""),
+    "ROUTES_COARSE_FINAL": (_path, ""),
     "DIRECTION_OVERLAP_MIN": (_number, "0.7"),
     "WALK_LINKS_COARSE": (_path, ""),
     "FINE_TO_COARSE": (_path, ""),

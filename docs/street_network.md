@@ -14,8 +14,8 @@ that graph. This step builds it alongside the existing outputs, which don't chan
 
 All figures below come from the run with the settings in `.env` (`THRESHOLD=400`,
 `COVERAGE=400`, `METRO_BOX=-16.281 -71.687 -16.50 -71.45`, `BUS_SPEED_PROFILE=peak`,
-`CANDIDATE_RULE=true`, `MIN_POP=200`, `DETOUR_MAX=2`, `MAX_LINK_M=3000`) and the OpenStreetMap download of
-2026-12-01.
+`CANDIDATE_RULE=true`, `MIN_POP=200`, `DETOUR_MAX=2`, `MAX_LINK_M=3000`, `TRIM_MAX_SLOWDOWN=1.25`) and the
+OpenStreetMap downloads of 2026-12-01 (drivable and pedestrian networks).
 
 ## Running it
 
@@ -24,17 +24,20 @@ python build_stops.py          # settings from .env
 ```
 
 The step runs when `STREETS` is set, and needs `BLOCKS` and `METRO_BOX`. The first run
-downloads the street network (about 2 minutes) and caches it to `STREETS`. Later runs read
-the cache (the full build takes about 30 s). Changing `METRO_BOX` downloads it again.
+downloads the drivable and pedestrian networks (about 2 minutes each) and caches them to
+`STREETS` and `WALK_STREETS`. Later runs read the caches (the full build takes about 50 s).
+Changing `METRO_BOX` downloads them again. Overpass sometimes times out; just run again.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STREETS` | (off) | Cached OSM street network (GraphML). Empty turns the whole step off |
+| `STREETS` | (off) | Cached OSM drivable network (GraphML). Empty turns the whole step off |
+| `WALK_STREETS` | (off) | Cached OSM pedestrian network (GraphML) for every walking distance. Empty: walk along the drivable streets |
 | `BUS_SPEED_PROFILE` | `peak` | `peak` (7.3 km/h) or `offpeak` (23.2 km/h): the PMUS commercial speed the existing routes are calibrated to |
-| `CANDIDATE_RULE` | `true` | `true`: the TNDP adds rule-based candidate nodes. `false`: it adds the hand-placed stops instead (unless `IGNORE_NEW_STOPS`) |
+| `CANDIDATE_RULE` | `true` | `true`: the TNDP adds rule-based candidate nodes, for blocks farther than `COVERAGE` on foot from every official stop. `false`: it adds the hand-placed stops instead (unless `IGNORE_NEW_STOPS`) |
 | `MIN_POP` | `200` | A group of uncovered blocks becomes a candidate only with more than this many people |
 | `DETOUR_MAX` | `2` | Drop a link if its shortest street distance is more than this times the straight line |
 | `MAX_LINK_M` | `3000` | Drop a link longer than this in a straight line, in meters (`0`: no limit) |
+| `TRIM_MAX_SLOWDOWN` | `1.25` | Trim a route's filling bounce only if the gap's new chain takes at most this times its fastest chain (see [section 5](#5-existing-routes-as-a-solution-on-this-graph)) |
 | `ZONES_TNDP`, `GRAPH_TNDP`, `ROUTES_EXISTING` | (off) | Output paths |
 
 `THRESHOLD`, `NO_MERGE`, `COVERAGE` and `METRO_BOX` mean the same as for the existing outputs.
@@ -68,20 +71,21 @@ k = v_PMUS / (sum of route lengths / sum of route free-flow times)
 - **Route time** is `time_min`: the time along its `path` on the candidate links (see [section 5](#5-existing-routes-as-a-solution-on-this-graph)).
 - **Which routes.** The 235 routes with every stop inside the metro box, 3,801 km in total. The other 6 leave the box, so their line length includes parts their path skips.
 - **Why the order of steps doesn't matter.** Links and paths are found at free-flow speed and every time is rescaled afterwards. Scaling all times by one factor doesn't change which path is fastest, so links and paths are the same as with the final speeds.
-- **The result.** At free-flow speed the routes would average 38.3 km/h, so *k* = 7.3 / 38.3 = **0.1908** at peak (0.6064 off-peak). After scaling, the 235 routes average exactly 7.3 km/h (23.2 off-peak). Including the 6 routes that leave the box, the average is 7.4 km/h.
+- **The result.** At free-flow speed the routes would average 37.9 km/h on their (trimmed) paths, so *k* = 7.3 / 37.9 = **0.1925** at peak (0.6118 off-peak). After scaling, the 235 routes average exactly 7.3 km/h (23.2 off-peak). Including the 6 routes that leave the box, the average is 7.4 km/h.
+- **It depends on the zones.** Route paths run between zone points, so the factor moves a little when the zones change. It was 0.1908 with the 92 straight-line candidates and is 0.1925 with the 234 walking ones.
 
-This replaces an earlier calibration on the whole street network, which gave *k* = 0.205. That made the existing routes about 7% faster than the PMUS (7.8 km/h at peak), because buses run on faster roads than the average street. With the routes calibrated, the network as a whole averages **6.8 km/h** at peak (21.6 off-peak). Relative speeds between road types still come from the speed limits:
+This replaces an earlier calibration on the whole street network, which gave *k* = 0.205. That made the existing routes about 7% faster than the PMUS (7.8 km/h at peak), because buses run on faster roads than the average street. With the routes calibrated, the network as a whole averages **6.9 km/h** at peak (21.8 off-peak). Relative speeds between road types still come from the speed limits:
 
 | Road type | km | Bus km/h, peak | Bus km/h, off-peak |
 |---|---:|---:|---:|
-| residential | 4,000 | 6.5 | 20.8 |
-| tertiary | 561 | 7.7 | 24.6 |
-| secondary | 238 | 8.8 | 27.9 |
-| unclassified | 233 | 7.6 | 24.0 |
-| primary | 159 | 8.9 | 28.2 |
-| living_street | 81 | 4.5 | 14.2 |
-| trunk | 50 | 10.2 | 32.4 |
-| motorway | 9 | 12.0 | 38.2 |
+| residential | 4,000 | 6.6 | 20.9 |
+| tertiary | 561 | 7.8 | 24.8 |
+| secondary | 238 | 8.9 | 28.2 |
+| unclassified | 233 | 7.6 | 24.2 |
+| primary | 159 | 9.0 | 28.5 |
+| living_street | 81 | 4.5 | 14.4 |
+| trunk | 50 | 10.3 | 32.6 |
+| motorway | 9 | 12.1 | 38.5 |
 
 The full table is saved in `graph_tndp.json` as `speed_by_road_type`, with the factor as `speed_factor` and the network average as `network_bus_kmh`.
 
@@ -112,38 +116,57 @@ Instead, each point is placed at the **nearest point on the nearest street** (`S
 
 Shortest paths use scipy's Dijkstra on this enlarged graph. They were checked against plain node-to-node Dijkstra, and against points on one segment (where the distance must equal their separation along it); both match exactly.
 
+### Pedestrian network
+
+Every walking distance (coverage, block assignment, candidate selection) uses OSM's **pedestrian network**:
+- It is downloaded like the drivable one: `graph_from_bbox(network_type="walk", simplify=True)`, same box and margin.
+- It is cached to `WALK_STREETS` (`data/streets_walk.graphml`, 68 MB, git-ignored, downloaded 2026-12-01).
+- It has 57,154 nodes, 84,567 segments and 6,288 km, against 5,345 km of drivable streets. It adds footpaths, stairs, pedestrian streets and passages, and drops motorways and other roads closed to pedestrians.
+- It is used undirected and without times: `StreetGraph` with no speed profile.
+- Points are placed on it the same way (nearest point on the nearest path, inserted as a node).
+
+Bus links and bus times still use the drivable network. The candidate points are placed on drivable streets, because buses have to reach them. With `WALK_STREETS` empty, walks fall back to the drivable network, which is what the previous version did.
+
 ## 2. Candidate nodes for unserved areas
 
 `tndp.candidate_nodes` replaces the hand-placed stops with a rule:
-1. **Find uncovered blocks.** These are blocks farther than `COVERAGE` (400 m, straight line) from every official stop: 4,251 blocks with 64,022 people.
-2. **Group them.** Complete linkage, cut at `THRESHOLD` (400 m), the same method as the stop zones (`clustering.complete_linkage_labels`). No two blocks of a group are more than 400 m apart. This gives 611 groups.
-3. **Keep the large groups.** Groups with more than `MIN_POP` (200) people become candidates: **92 candidates, holding 33,380 people**. The other 519 groups (30,642 people) are scattered small settlements left out.
-4. **Place each candidate.** It goes at the group's **population-weighted medoid**: the block with the smallest population-weighted total distance to the group's other blocks, so it is a real block. Then it moves to the nearest point on a street (median 24 m, at most 519 m, in an area with no drivable street mapped).
+1. **Find uncovered blocks.** These are blocks farther than `COVERAGE` (400 m) **on foot** from every official stop: 6,567 blocks with 147,016 people. Walking is measured on the pedestrian network, as in [section 3](#3-every-block-belongs-to-a-zone).
+   - Until this version, candidates were chosen by straight-line coverage: 4,251 blocks and 64,022 people uncovered.
+2. **Group them.** Complete linkage, cut at `THRESHOLD` (400 m), the same method as the stop zones (`clustering.complete_linkage_labels`). No two blocks of a group are more than 400 m apart in a straight line. This gives 976 groups.
+3. **Keep the large groups.** Groups with more than `MIN_POP` (200) people become candidates: **234 candidates, holding 100,033 people** (92 by straight-line coverage). The other 742 groups (46,983 people) are scattered small settlements left out.
+4. **Place each candidate.** It goes at the group's **population-weighted medoid**: the block with the smallest population-weighted total distance to the group's other blocks, so it is a real block. Then it moves to the nearest point on a drivable street (median 25 m, at most 519 m, in an area with no drivable street mapped).
 
-**Coverage compared.** Population farther than 400 m from every stop, out of the 21,931 blocks in the box (1,022,292 people). Walking is measured as in [section 3](#3-every-block-belongs-to-a-zone), and both columns use every official stop, including those outside the box:
+**Coverage compared.** Population farther than 400 m from every stop, out of the 21,931 blocks in the box (1,022,292 people). Both columns use every official stop, including those outside the box:
 
 | Stops | Straight line: uncovered people | Blocks | Walking: uncovered people | Blocks |
 |---|---:|---:|---:|---:|
-| Official only | 64,022 (6.3%) | 4,251 | **163,960 (16.0%)** | 7,070 |
-| Official + 92 rule-based candidates | 22,200 (2.2%) | 2,540 | 121,479 (11.9%) | 5,600 |
-| Official + 303 hand-placed stops | 20,274 (2.0%) | 1,240 | 128,568 (12.6%) | 4,808 |
+| Official only | 64,022 (6.3%) | 4,251 | **147,016 (14.4%)** | 6,567 |
+| Official + 234 candidates chosen by walking (now used) | 17,553 (1.7%) | 2,262 | **49,318 (4.8%)** | 3,926 |
+| Official + 92 candidates chosen by straight line (before) | 22,200 (2.2%) | 2,540 | 103,746 (10.1%) | 5,048 |
+| Official + 303 hand-placed stops | 20,274 (2.0%) | 1,240 | 110,785 (10.8%) | 4,280 |
 
-- **Walking is much stricter.** With official stops only, 16.0% of the population is more than 400 m away on foot, against 6.3% in a straight line. About 100,000 people live within 400 m of a stop as the crow flies but not by street.
-- **Rule against hand-placed.** The rule gets close to the hand-placed result in a straight line with less than a third as many points. On foot it does slightly better than the hand-placed stops: 121,479 people uncovered against 128,568.
-- The candidates are still chosen by straight-line coverage. Choosing them by walking coverage would target the extra ~100,000 people.
+Walking along the drivable streets (the previous version) left more people uncovered:
 
-Some differences between the two approaches:
-- The hand-placed stops also cover many low-population blocks that the 200-person rule leaves out, so they uncover far fewer blocks.
-- A candidate covers 400 m around one point, while its group can be up to 400 m wide. Blocks at the far side of a large group can stay uncovered.
-- `MIN_POP` controls how many candidates there are and how far the rule goes into sparse settlements.
+| Stops | Uncovered on foot, drivable streets | Uncovered on foot, pedestrian network |
+|---|---:|---:|
+| Official only | 163,960 (16.0%) | 147,016 (14.4%) |
+| Official + 92 straight-line candidates | 121,479 (11.9%) | 103,746 (10.1%) |
+| Official + 303 hand-placed stops | 128,568 (12.6%) | 110,785 (10.8%) |
+
+Findings:
+- **The pedestrian network helps, but walking is still much stricter than the straight line.** Footpaths and passages bring about 17,000 more people within 400 m of an official stop, but 14.4% of the population is still more than 400 m away on foot, against 6.3% in a straight line.
+- **Choosing candidates by walking roughly triples their number** (234 instead of 92). It cuts the population uncovered on foot from 147,016 to 49,318, so two thirds of it is covered. It is also better in a straight line (1.7% against 2.2%), because the walking-uncovered blocks include all the straight-line-uncovered ones.
+- **Rule against hand-placed.** On foot, both rules do better than the hand-placed stops (10.8% uncovered). The walking rule leaves under half as many people uncovered, but with 234 points instead of 303.
+- The 46,983 people left out live in groups of 200 or fewer. `MIN_POP` controls how far the rule goes into sparse settlements.
+- A candidate covers 400 m on foot around one point, while its group can be up to 400 m wide. Blocks at the far side of a large group can stay uncovered.
 
 ## 3. Every block belongs to a zone
 
 `tndp.assign_blocks` assigns every block in the metro box (21,931, covered or not) to a zone:
 - **Which zone.** The zone of the stop the block can reach on foot in the shortest distance.
-- **The walk.** Straight from the block centroid to its nearest street, along the streets, then straight from the street to the stop. It uses the same drivable-street graph (pedestrians ignore one-way rules, so it is undirected).
-- **The search.** A single multi-source Dijkstra from all 3,949 distinct stop locations in the box, plus the candidate points.
-- **Far from any street.** 95 blocks are more than 200 m (`WALK_SNAP_MAX_M` in `tndp.py`) from every street. They use the straight-line distance to the nearest stop instead.
+- **The walk.** Straight from the block centroid to its nearest path, along the pedestrian network, then straight from the network to the stop.
+- **The search.** A single multi-source Dijkstra from all 3,949 distinct stop locations in the box, plus the candidate points. This is `tndp.walk_distances`, which the coverage comparison also uses.
+- **Far from any path.** 23 blocks are more than 200 m (`WALK_SNAP_MAX_M` in `tndp.py`) from every path; there were 95 on the drivable network. They use the straight-line distance to the nearest stop instead.
 
 Each zone stores:
 - `population`: the sum over its blocks;
@@ -151,78 +174,92 @@ Each zone stores:
 - `mean_walk_m`: the population-weighted mean walking distance from its blocks to their nearest stop in the zone. It is `null` for zones with no population. This is for access times later.
 
 Results:
-- Walk to the nearest stop: median 234 m, population-weighted mean 245 m, 90th percentile 814 m.
-- **88.1% of the population is within 400 m walking** of a stop. That compares with 97.8% within 400 m in a straight line, with the candidates.
-- Walking distance / straight-line distance to the same stop: median 1.39. That is typical for a street grid, plus the leg from the block centroid to its street.
-- 4,876 blocks (22%) reach a stop of a different zone on foot than the nearest stop in a straight line. This is expected near zone borders, where stops of two zones are about equally close.
-- Population per zone: median 866, max 6,637. 29 zones have no population: no block is nearer on foot to their stops than to another zone's.
-- Candidate zones: a candidate's zone population (median 598) differs from its group's population. Some of the group's blocks walk to an official stop sooner, and some blocks from other small groups walk to the candidate.
+- Walk to the nearest stop: median 210 m, population-weighted mean 214 m, 90th percentile 693 m.
+- **95.2% of the population is within 400 m walking** of a TNDP stop (official stops in the box + the 234 candidates).
+- Walking distance / straight-line distance to the same stop: median 1.40. That is typical for a street grid, plus the leg from the block centroid to its path.
+- 4,126 blocks (19%) reach a stop of a different zone on foot than the nearest stop in a straight line. This is expected near zone borders, where stops of two zones are about equally close.
+- Population per zone: median 749, max 5,604. 31 zones have no population: no block is nearer on foot to their stops than to another zone's.
+- Candidate zones: a candidate's zone population (median 529) differs from its group's population (median 338). Some of the group's blocks walk to an official stop sooner, and blocks from other groups, including small left-out ones, walk to the candidate.
 
-Assumptions:
-- **Walking uses the drivable network.** Footpaths, stairs and pedestrian streets aren't in it, so walks across ravines or through pedestrian passages can be overestimated. Downloading `network_type="walk"` would refine this.
-- **A block is its centroid,** carrying all its population.
+Assumption: **a block is its centroid,** carrying all its population.
 
 ## 4. Candidate-link graph between zones
 
 **Nodes.**
-- There are 937 zones: 845 zones of official stops, built by the same complete linkage as `nodes.json` but only from the 9,128 official stops **inside the metro box**, plus the 92 candidates.
+- There are 1,079 zones: 845 zones of official stops, built by the same complete linkage as `nodes.json` but only from the 9,128 official stops **inside the metro box**, plus the 234 candidates.
 - Stops, zones and blocks are all clipped to the box. 173 stops on 6 routes lie outside it.
-- Each zone's point is its medoid stop (or the candidate point), placed on its street as above.
+- Each zone's point is its medoid stop (or the candidate point), placed on its drivable street as above.
 - The existing `nodes.json` is unchanged: it still clusters every stop, including hand-placed ones unless `IGNORE_NEW_STOPS`.
 
 **Links** (`tndp.candidate_links`):
-1. **Neighbours.** The Delaunay triangulation of the zone points (projected to flat meters) gives 2,797 neighbouring pairs.
-2. **Weight.** The **fastest bus time** along the streets between the two zone points, in minutes (`time_min`).
+1. **Neighbours.** The Delaunay triangulation of the zone points (projected to flat meters) gives 3,222 neighbouring pairs.
+2. **Weight.** The **fastest bus time** along the drivable streets between the two zone points, in minutes (`time_min`).
 3. **Distances.** `street_m` is the **shortest street distance**, and `straight_m` is the straight line between the zone points.
-4. **Length rule.** A link is dropped if `straight_m > MAX_LINK_M` (3 km). These are mostly convex-hull links: Delaunay also joins zones along the outer edge of the city, across empty land. Before this rule there were 41 such links, up to 15 km and 145 min. **60 pairs** are dropped for length, 19 of which also failed the detour rule.
-5. **Detour rule.** A link is dropped if `street_m > DETOUR_MAX x straight_m` (2x): the zones are close but separated by a river, ravine or other barrier. **451 pairs** are dropped for detour. No pair lacks a street path.
-6. **Reconnection.** Dropping 511 links left **6 connected groups**: one main group plus five small groups of 1 to 3 zones, whose only street connections are more than twice the straight line. A TNDP can't serve a zone with no links. So dropped links are put back, **fastest first**, only when they join two groups that are still separate (Kruskal-style). This put back **5 links**, all of them detour links (none of the long links were needed). They are marked `"reinstated": true` and keep their `reason`. Remove them to get the strict rules.
+4. **Length rule.** A link is dropped if `straight_m > MAX_LINK_M` (3 km). These are mostly convex-hull links: Delaunay also joins zones along the outer edge of the city, across empty land. **63 pairs** are dropped for length.
+5. **Detour rule.** A link is dropped if `street_m > DETOUR_MAX x straight_m` (2x): the zones are close but separated by a river, ravine or other barrier. **634 pairs** are dropped for detour. No pair lacks a street path.
+6. **Reconnection.**
+   - Dropping 697 links left **6 connected groups**: one main group plus five small groups whose only street connections are more than twice the straight line. A TNDP can't serve a zone with no links.
+   - So dropped links are put back, **fastest first**, only when they join two groups that are still separate (Kruskal-style).
+   - This put back **5 links**, all of them detour links; none of the long links were needed.
+   - Reinstated links are marked `"reinstated": true` and keep their `reason`. Remove them to get the strict rules.
 
 Results:
 
 | | |
 |---|---|
-| Links | 2,291 (2,286 within both limits + 5 reinstated) |
-| Connected components | 1 (all 937 zones) |
+| Links | 2,530 (2,525 within both limits + 5 reinstated) |
+| Connected components | 1 (all 1,079 zones) |
 | Degree | min 1, median 5, max 10 |
-| Degree histogram (degree: zones) | 1: 15, 2: 46, 3: 118, 4: 173, 5: 256, 6: 204, 7: 86, 8: 29, 9: 9, 10: 1 |
-| Link time, peak (min) | min 1.0, p10 2.5, p25 3.5, median 5.2, p75 7.8, p90 12.1, p99 27.5, max 39.9 (mean 6.5) |
-| Link time bands (min) | <2: 78, 2–5: 1,008, 5–10: 843, 10–20: 312, 20–60: 50, >60: 0 |
-| Straight-line length | median 499 m, p90 1,007 m, max 2,908 m |
-| Street / straight line | median 1.29, p90 1.73 |
+| Degree histogram (degree: zones) | 1: 24, 2: 72, 3: 154, 4: 204, 5: 299, 6: 203, 7: 92, 8: 23, 9: 7, 10: 1 |
+| Link time, peak (min) | min 0.7, p10 2.5, p25 3.4, median 5.0, p75 7.1, p90 10.7, p99 26.0, max 39.5 (mean 6.1) |
+| Link time bands (min) | <2: 85, 2–5: 1,184, 5–10: 962, 10–20: 255, 20–60: 44, >60: 0 |
+| Straight-line length | median 462 m, p90 899 m, max 2,908 m |
+| Street / straight line | median 1.31, p90 1.73 |
 
-Off-peak, every time scales by exactly 7.3 / 23.2: median 1.6 min, p90 3.8 min, max 12.6 min.
+Off-peak, every time scales by exactly 7.3 / 23.2: median 1.6 min, p90 3.4 min, max 12.4 min.
 
-Link times are about 7% longer than in the first version, because the speed is now calibrated on the routes (factor 0.1908 instead of 0.205).
+The 142 extra candidate zones make links shorter on average (median 462 m, against 499 m with 92 candidates) in the areas they fill.
 
 ## 5. Existing routes as a solution on this graph
 
 `tndp.existing_routes` maps each of the 241 route directions to the TNDP zones:
 - **`zones`** is the zones the route's stops fall in, in stop order, with consecutive stops in the same zone counted once.
 - Stops outside the box are skipped. 6 routes have some, and `stops_outside_box` counts them.
-- **`path`** fills every pair of consecutive zones with no direct link with the shortest (fastest) chain of links between them, so every route is a valid walk on the candidate graph. The pairs are also listed in `segments_without_link`, and `expanded` is true if there was any.
-- **`revisited_zones`** lists the zones that appear more than once on `path`.
+- **`path`** fills every pair of consecutive zones with no direct link with the shortest (fastest) chain of links between them, so every route is a valid walk on the candidate graph. The pairs are also listed in `segments_without_link`, and `expanded` is true if there was any. Bounces that only the filling makes are then trimmed (below).
 - **`time_min`** is the route's time along `path`.
 - **`geometry_m`** is the route's length along its own route line, from its first to its last stop in the box.
+- **Trimming fields:** `trimmed` (bounces removed), `untrimmable` (filling bounces left), `trim_extra_min` (time the trimming added) and `revisited_zones` (zones that appear more than once on `path`).
 
 Results:
-- Consecutive zone pairs: 8,166. **1,337 (16.4%) have no direct link**, made of 408 distinct pairs:
-  - 1,199 aren't Delaunay neighbours, because another zone lies between them. Typically the route passes near that zone without having a stop in it.
+- Consecutive zone pairs: 8,166. **1,383 (16.9%) have no direct link**, made of 429 distinct pairs:
+  - 1,245 aren't Delaunay neighbours, because another zone lies between them. Typically the route passes near that zone without having a stop in it.
   - 138 are Delaunay neighbours whose link was dropped for the detour. The bus does make that detour, and the path follows it through the zones in between.
   - None are pairs dropped only for length: consecutive zones of a route are never 3 km apart.
-- **Expansion.** **239 of the 241 routes needed it** (all but `A000` and `7B`). The expansion adds 1,488 zones in total, so routes have a median of 35 zones visited and 40 on the path.
+- **Expansion.** **239 of the 241 routes needed it** (all but `A000` and `7B`). The filling adds 1,571 zones in total, so routes have a median of 35 zones visited and 41 on the path.
 - No pair is unreachable (`unreachable_segments` is empty everywhere).
-- **Revisits.**
-  - In their own stop order, 86 routes visit some zone twice. 65 have an A→B→A bounce, typically a route zig-zagging along a zone border, and 34 come back to a zone later on (some routes do both). 1 route ends in the zone it starts in.
-  - On the expanded path, **143 routes** revisit a zone, 57 of them only because of the expansion. 136 routes have an A→B→A bounce on the path.
-  - Most of these come from filling a gap through a zone the route also visits itself. For example, stop order A, C, B with no A–C link gives A→B→C→B. Only 4 routes revisit a zone that is purely inserted by the expansion.
-  - For the optimizer, these are real walks on the graph but not simple paths. If routes must be simple paths, the bounces would need trimming.
-- Speed: the 235 routes inside the box average exactly the PMUS speed by construction, and all 241 average 7.4 km/h (see the calibration above).
+- Every path was checked: each consecutive pair is a link, and every route's own zones appear on it in stop order.
+
+**Trimming A→B→A bounces** (`tndp._fill_route`):
+- **Bounces in the route's own stop order are kept.** 65 routes have one, typically zig-zagging along a zone border. 86 routes revisit some zone in their own stop order, counting later returns.
+- **The bounces the filling makes don't have an inserted B.** The expected case (own A, inserted B, own A) never happens, because the filling chains are shortest paths and never repeat a zone. In every filling bounce, **B is one of the route's own stops** and the inserted zone is an outer A. For example:
+  - The route stops in A then B, and the fastest chain from B to its next stop goes back through A (own, own, inserted).
+  - The chain into B passes through A, and the route's next stop is A (inserted, own, own).
+- **So a bounce can't be removed by deleting a zone** without either losing a stop or breaking the walk. Instead, the gap whose chain inserted A is re-filled with the fastest chain that **avoids A**, which removes the bounce, keeps a valid walk and keeps every stop. This repeats until no filling bounce can be trimmed.
+- **Re-filling has a cost limit.** These bounces are usually on genuinely the fastest way through: B is a stop on a short spur, or A is a bottleneck such as a bridge that the bus really does pass twice.
+  - Without a limit, avoiding A made the new chain a median 1.7 times slower (up to 8.5 times). That added 1,922 min over all routes and up to 135 min on one, and it would also have distorted the speed calibration.
+  - So a gap is only re-filled if the new chain takes at most `TRIM_MAX_SLOWDOWN` (1.25) times the gap's original fastest chain. Set it to a large value to trim every bounce that has any way around.
+- **Result:** **30 bounces trimmed in 28 routes**, adding 61.4 min over all routes, at most 10.3 min on one. **175 filling bounces remain in 99 routes**, because there is no chain around them within 1.25 times the time.
+- **Routes that still revisit a zone: 138 of 241.**
+  - 86 of them revisit in their own stop order.
+  - 52 revisit only because of the filling.
+  - 131 routes still have an A→B→A bounce on the path.
+- **For the optimizer,** the paths are valid walks on the graph but not always simple paths. The remaining bounces reflect the street network: the fastest way past those stops really does go back through the neighbouring zone.
+- **Speed:** the 235 routes inside the box average exactly the PMUS speed by construction (on the trimmed paths), and all 241 average 7.4 km/h.
 
 ## Output formats
 
 **`zones_tndp.json`**
-- Top level: the run's settings (`max_diameter_m, coverage_m, metro_box, candidate_rule, min_pop, speed_profile, bus_speed_kmh, speed_calibration, speed_factor, network_bus_kmh, detour_max, max_link_m, osm_downloaded`).
+- Top level: the run's settings (`max_diameter_m, coverage_m, metro_box, candidate_rule, min_pop, speed_profile, bus_speed_kmh, speed_calibration, speed_factor, network_bus_kmh, detour_max, max_link_m, trim_max_slowdown, osm_downloaded, walk_network, candidates_by`).
 - `zones`: one entry per zone:
   - `id`, `kind` (`official` | `hand_placed` | `candidate`), `lat`, `lng`, `diameter_m`;
   - `street`: `{"node": OSM id of the nearer end, "edge": [OSM u, OSM v], "fraction": 0..1 from u}` and `snap_m`;
@@ -238,7 +275,7 @@ Results:
 
 **`routes_existing.json`**
 - Settings.
-- `routes`: `[{id, short_name, long_name, agency, zones, path, expanded, revisited_zones, time_min, geometry_m, stops_outside_box, segments_without_link, unreachable_segments}]`.
+- `routes`: `[{id, short_name, long_name, agency, zones, path, expanded, trimmed, untrimmable, trim_extra_min, revisited_zones, time_min, geometry_m, stops_outside_box, segments_without_link, unreachable_segments}]`.
 - Route names contain `→`, so don't print them to the Windows console.
 
 ## Map
@@ -249,11 +286,11 @@ Results:
 - **TNDP links** (dark green lines; dashed = reinstated): the tooltip shows bus minutes, street and straight-line meters, and why a reinstated link was dropped. The lines are drawn straight, but their times follow the streets.
 - **TNDP dropped links** (red dashed), with the reason.
 
-Block tooltips also show the block's TNDP zone and its walk to that zone's nearest stop. The panel gets a "TNDP on the street network" section, with straight-line and walking coverage, the speeds, links and route expansion.
+Block tooltips also show the block's TNDP zone and its walk to that zone's nearest stop. The panel gets a "TNDP on the street network" section, with walking and straight-line coverage, the speeds, links, route expansion and trimming.
 
 ## Not done yet
 
 - The O-D matrix.
 - The coarse zoning.
 - Directed travel times and stop dwell times.
-- A walking network separate from the drivable one.
+- Choosing candidates by walking distance at the group level: groups are still formed by straight-line complete linkage.

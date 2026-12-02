@@ -251,11 +251,11 @@
       const t = s.tndpLinkTimeMin;
       lines.push(
         `<b>TNDP on the street network</b> (existing routes at the ${s.speedProfile} PMUS speed ${s.busSpeedKmh} km/h; network ${s.networkBusKmh} km/h)`,
-        `Uncovered population, straight line: ${formatNumber(s.uncoveredOfficial)} official only; ${formatNumber(s.uncoveredRule)} + ${formatNumber(s.stopsRule)} candidates; ${formatNumber(s.uncoveredHandPlaced)} + ${formatNumber(s.stopsHandPlaced)} hand-placed`,
-        `Uncovered population, walking: ${formatNumber(s.uncoveredWalkOfficial)} official only; ${formatNumber(s.uncoveredWalkRule)} + candidates; ${formatNumber(s.uncoveredWalkHandPlaced)} + hand-placed`,
+        `Uncovered population, walking (${s.walkNetwork === "walk" ? "pedestrian network" : "drivable streets"}): ${formatNumber(s.uncoveredWalkOfficial)} official only; ${formatNumber(s.uncoveredWalkRule)} + ${formatNumber(s.stopsRule)} candidates (chosen by walking); ${formatNumber(s.uncoveredWalkHandPlaced)} + ${formatNumber(s.stopsHandPlaced)} hand-placed`,
+        `Uncovered population, straight line: ${formatNumber(s.uncoveredOfficial)} official only; ${formatNumber(s.uncoveredRule)} + candidates; ${formatNumber(s.uncoveredHandPlaced)} + hand-placed`,
         `Zones: ${formatNumber(s.tndpZones)} (${formatNumber(s.tndpCandidateZones)} candidates); within ${CONFIG.coverageM} m walk: ${formatPercent(s.tndpPopulationWithinWalk, s.tndpPopulation)} of people; mean walk ${s.tndpWalkMeanM} m`,
         `Links: ${formatNumber(s.tndpLinks)} (${formatNumber(s.tndpDropped)} dropped for detour or length, ${s.tndpReinstated} put back); ${s.tndpComponents} component(s); bus time median ${t.p50} min, max ${t.p100} min`,
-        `Existing routes: ${formatNumber(s.routeSegmentsWithoutLink)} of ${formatNumber(s.routeSegments)} zone pairs with no direct link; ${s.routesExpanded} of ${s.routeDirections} routes expanded; ${s.routesRevisitingOnPath} revisit a zone`
+        `Existing routes: ${formatNumber(s.routeSegmentsWithoutLink)} of ${formatNumber(s.routeSegments)} zone pairs with no direct link; ${s.routesExpanded} of ${s.routeDirections} routes expanded; ${s.bouncesTrimmed} filling bounces trimmed; ${s.routesRevisitingOnPath} still revisit a zone`
       );
     }
     const box = s.metroBox ? `NW ${s.metroBox[0].join(", ")} / SE ${s.metroBox[1].join(", ")}` : "none";

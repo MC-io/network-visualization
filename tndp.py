@@ -5,6 +5,7 @@ solution on those links. See docs/street_network.md for the method and assumptio
 
 from pathlib import Path
 
+import networkx as nx
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
@@ -28,15 +29,16 @@ def _percentiles(values, digits=1):
     return {f"p{p}": round(float(np.percentile(values, p)), digits) for p in (0, 10, 25, 50, 75, 90, 100)}
 
 
-def candidate_nodes(blocks, streets, max_diameter_m, min_population):
-    """Candidate nodes for the blocks that no official stop covers (block["covered"] is False).
+def candidate_nodes(blocks, uncovered, streets, max_diameter_m, min_population, basis, quiet=False):
+    """Candidate nodes for the blocks that no official stop covers.
 
-    The uncovered blocks are grouped by complete linkage at max_diameter_m. Every group with
+    uncovered holds one bool per block; basis says how coverage was measured ("walking"
+    or "straight line"), for the report. The uncovered blocks are grouped by complete linkage at max_diameter_m. Every group with
     more than min_population people gets a candidate at its population-weighted medoid (the
     block with the smallest population-weighted distance to the others), moved to the
     nearest point on a street. Returns (candidates, summary).
     """
-    uncovered = [block for block in blocks if not block["covered"]]
+    uncovered = [block for block, out in zip(blocks, uncovered) if out]
     xyz = to_xyz([(block["lat"], block["lng"]) for block in uncovered])
     labels = complete_linkage_labels(xyz, max_diameter_m)
     members_by_label = {}
@@ -80,7 +82,12 @@ def candidate_nodes(blocks, streets, max_diameter_m, min_population):
         "candidateSnapMaxM": round(float(max(c["snap_m"] for c in candidates))) if candidates else None,
     }
     s = summary
-    print(f"\nCandidate nodes - uncovered blocks grouped by complete linkage ({max_diameter_m:g} m), groups above {min_population:g} people:")
+    if quiet:
+        return candidates, summary
+    print(
+        f"\nCandidate nodes - blocks uncovered by {basis}, grouped by complete linkage ({max_diameter_m:g} m), "
+        f"groups above {min_population:g} people:"
+    )
     print(f"  Groups of uncovered blocks: {s['uncoveredGroups']:,}; candidates: {s['candidates']:,}")
     print(f"  Population in candidate groups: {s['candidatePopulation']:,} of {uncovered_population:,} uncovered")
     print(f"  Left out: {small_groups:,} groups of at most {min_population:g} people ({small_population:,} people)")
@@ -346,15 +353,17 @@ def links_summary(zones, links, dropped, components_before):
     return summary
 
 
-def existing_routes(official, tndp_stops, data_dir, zones, links, dropped):
+def existing_routes(official, tndp_stops, data_dir, zones, links, dropped, max_slowdown):
     """Each current route direction as the sequence of TNDP zones it visits, and as a path of links.
 
     official is every official stop (in and out of the metro box); tndp_stops are the stops
     the TNDP zones were built from, with stop["zone"] set. Stops outside the box are
     skipped. Consecutive stops in the same zone count as one visit. Every pair of
     consecutive zones with no direct link is filled with the fastest chain of links between
-    them, so "path" is a walk on the links. Sets on each route "expanded" (some pair needed
-    filling) and "revisited_zones" (zones that appear more than once on its path).
+    them, so "path" is a walk on the links. Bounces that only the filling creates are then
+    trimmed where that costs at most max_slowdown (see _fill_route). Sets on each route "expanded" (some pair needed filling),
+    "trimmed" (bounces removed), "trim_extra_min" (time the trimming added) and
+    "revisited_zones" (zones that appear more than once on its path).
     Returns (routes, stats for routes_summary).
     """
     zone_of_stop = {stop["id"]: stop["zone"] for stop in tndp_stops}
@@ -415,15 +424,18 @@ def existing_routes(official, tndp_stops, data_dir, zones, links, dropped):
     reason_of_pair = {}
     for link in dropped + [link for link in links if link.get("reinstated")]:
         reason_of_pair[(link["a"], link["b"])] = reason_of_pair[(link["b"], link["a"])] = link["reason"]
-    stats = {"segments": 0, "without_link": 0, "unreachable": 0, "missing_pairs": len(missing), "by_reason": {}}
+    stats = {"segments": 0, "without_link": 0, "unreachable": 0, "missing_pairs": len(missing), "by_reason": {}, "max_slowdown": max_slowdown}
+    link_graph = nx.Graph()
+    link_graph.add_nodes_from(range(n))
+    link_graph.add_weighted_edges_from((link["a"], link["b"], link["time_min"]) for link in links)
     for route in routes:
-        path = route["zones"][:1]
         route["segments_without_link"] = []
         route["unreachable_segments"] = []
+        chains = []  # one per pair of consecutive zones, from the first zone to the second
         for pair in zip(route["zones"], route["zones"][1:]):
             stats["segments"] += 1
             if pair in time_of_link:
-                path.append(pair[1])
+                chains.append(list(pair))
                 continue
             stats["without_link"] += 1
             reason = reason_of_pair.get(pair, NOT_NEIGHBOURS)
@@ -432,14 +444,90 @@ def existing_routes(official, tndp_stops, data_dir, zones, links, dropped):
             if chain[pair] is None:
                 stats["unreachable"] += 1
                 route["unreachable_segments"].append(list(pair))
-                path.append(pair[1])  # kept so the path still visits every zone
+                chains.append(list(pair))  # kept so the path still visits every zone
             else:
-                path.extend(chain[pair][1:])
+                chains.append(chain[pair])
+        untrimmed = sum(time_of_link.get(pair, 0.0) for c in chains for pair in zip(c, c[1:]))
+        path, route["trimmed"], route["untrimmable"] = _fill_route(chains, link_graph, max_slowdown)
         route["path"] = path
         route["expanded"] = bool(route["segments_without_link"])
         route["revisited_zones"] = sorted(zone for zone in set(path) if path.count(zone) > 1)
         route["time_min"] = sum(time_of_link.get(pair, 0.0) for pair in zip(path, path[1:]))
+        route["trim_extra_min"] = route["time_min"] - untrimmed
     return routes, stats
+
+
+def _assemble(chains):
+    """The route's path from its chains: [(zone, gap)] where gap is None for the route's own
+    visits and the index of the chain a zone was inserted by otherwise."""
+    path = [(chains[0][0], None)] if chains else []
+    for gap, chain in enumerate(chains):
+        path.extend((zone, gap) for zone in chain[1:-1])
+        path.append((chain[-1], None))
+    return path
+
+
+def _fill_route(chains, link_graph, max_slowdown):
+    """Trim the X, Y, X bounces on a route's path that only the gap filling creates.
+
+    chains are the fastest chain of links filling each pair of the route's consecutive own
+    visits (just the pair when they are linked). Bounces made only
+    of own visits are the route's own and are kept. In a filling bounce the middle zone Y
+    is always an own visit (a chain is a shortest path, so it never repeats a zone), and an
+    outer X was inserted by the chain into or out of Y. That chain is re-filled with the
+    fastest chain that avoids X (and every zone avoided before for it), which removes the
+    bounce while keeping a valid walk and every own visit. The bounce stays if there is no
+    such chain, or if it takes more than max_slowdown times the gap's original fastest chain.
+    Repeats until no filling bounce can be trimmed. Returns (path, bounces trimmed,
+    bounces left that couldn't be).
+    """
+    avoid = [set() for _ in chains]
+    # Only filled gaps (chains of 3+ zones) are ever re-filled, and those are all reachable
+    fastest = [nx.path_weight(link_graph, chain, "weight") if len(chain) > 2 else 0.0 for chain in chains]
+    stuck = set()
+    trimmed = 0
+    while True:
+        path = _assemble(chains)
+        bounce = next(
+            (
+                i
+                for i in range(len(path) - 2)
+                if path[i][0] == path[i + 2][0]
+                and any(gap is not None for _, gap in path[i : i + 3])
+                and (tuple(path[i : i + 3]) not in stuck)
+            ),
+            None,
+        )
+        if bounce is None:
+            break
+        (x, left_gap), _, (_, right_gap) = path[bounce : bounce + 3]
+        changed = False
+        for gap in (left_gap, right_gap):
+            if gap is None or x in avoid[gap]:
+                continue
+            start, end = chains[gap][0], chains[gap][-1]
+            try:
+                view = nx.restricted_view(link_graph, (avoid[gap] | {x}) - {start, end}, [])
+                rerouted = nx.dijkstra_path(view, start, end, weight="weight")
+            except nx.NetworkXNoPath:
+                continue
+            if nx.path_weight(link_graph, rerouted, "weight") <= max_slowdown * fastest[gap]:
+                avoid[gap].add(x)
+                chains[gap] = rerouted
+                changed = True
+                break
+        if changed:
+            trimmed += 1
+        else:
+            stuck.add(tuple(path[bounce : bounce + 3]))
+    filling_bounces = sum(
+        1 for i in range(len(path) - 2) if path[i][0] == path[i + 2][0] and any(gap is not None for _, gap in path[i : i + 3])
+    )
+    return [zone for zone, _ in path], trimmed, filling_bounces
+
+
+def _has_bounce(zones):
+    return any(a == c for a, c in zip(zones, zones[2:]))
 
 
 def calibrate_speed(routes, streets, links, dropped):
@@ -459,6 +547,8 @@ def calibrate_speed(routes, streets, links, dropped):
     streets.set_speed_factor(factor)
     for item in links + dropped + routes:
         item["time_min"] *= ratio
+    for route in routes:
+        route["trim_extra_min"] *= ratio
 
     summary = {
         "calibrationRoutes": len(used),
@@ -481,9 +571,12 @@ def calibrate_speed(routes, streets, links, dropped):
 def routes_summary(routes, stats):
     """Print and return how the existing routes map onto the links."""
     expanded = [r for r in routes if r["expanded"]]
+    trimmed = [r for r in routes if r["trimmed"]]
     revisit_visits = [r for r in routes if len(set(r["zones"])) < len(r["zones"])]
     revisit_path = [r for r in routes if r["revisited_zones"]]
     by_expansion = [r for r in revisit_path if len(set(r["zones"])) == len(r["zones"])]
+    bounce_own = [r for r in routes if _has_bounce(r["zones"])]
+    bounce_path = [r for r in routes if _has_bounce(r["path"])]
     timed = [r for r in routes if r["time_min"] > 0 and not r["unreachable_segments"]]
     km = sum(r["geometry_m"] for r in timed) / 1000
     hours = sum(r["time_min"] for r in timed) / 60
@@ -497,6 +590,15 @@ def routes_summary(routes, stats):
         "routeUnreachableSegments": s["unreachable"],
         "routesWithStopsOutsideBox": sum(r["stops_outside_box"] > 0 for r in routes),
         "routesExpanded": len(expanded),
+        "routesTrimmed": len(trimmed),
+        "bouncesTrimmed": sum(r["trimmed"] for r in routes),
+        "bouncesUntrimmable": sum(r["untrimmable"] for r in routes),
+        "trimMaxSlowdown": stats["max_slowdown"],
+        "routesUntrimmable": sum(r["untrimmable"] > 0 for r in routes),
+        "trimExtraMin": round(sum(r["trim_extra_min"] for r in routes), 1),
+        "trimExtraMaxMin": round(max(r["trim_extra_min"] for r in routes), 1),
+        "routesBouncingInVisits": len(bounce_own),
+        "routesBouncingOnPath": len(bounce_path),
         "routesRevisitingInVisits": len(revisit_visits),
         "routesRevisitingOnPath": len(revisit_path),
         "routesRevisitingOnlyByExpansion": len(by_expansion),
@@ -516,8 +618,16 @@ def routes_summary(routes, stats):
     if s["unreachable"]:
         print(f"  Pairs with no chain of links at all: {s['unreachable']:,}")
     print(
-        f"  Routes visiting a zone more than once: {len(revisit_visits):,} in their own stop order; "
-        f"{len(revisit_path):,} on the expanded path ({len(by_expansion):,} only because of the expansion)"
+        f"  A-B-A bounces made only by the filling, trimmed: {summary['bouncesTrimmed']:,} in {len(trimmed):,} routes; "
+        f"left (no chain around them within {summary['trimMaxSlowdown']:g}x): {summary['bouncesUntrimmable']:,} in {summary['routesUntrimmable']:,} routes"
+    )
+    print(
+        f"    Time the trimming added: {summary['trimExtraMin']:,} min over all routes, at most {summary['trimExtraMaxMin']} min on one"
+    )
+    print(f"  Routes with an A-B-A bounce: {len(bounce_own):,} in their own stop order; {len(bounce_path):,} on the trimmed path")
+    print(
+        f"  Routes still visiting a zone more than once: {len(revisit_path):,} on the trimmed path "
+        f"({len(revisit_visits):,} revisit in their own stop order, {len(by_expansion):,} only because of the filling)"
     )
     print(f"  Zones per route: median {summary['routeMedianZones']} visited, {summary['routeMedianPathZones']} on the path of links")
     print(f"  All routes, length along the route lines / time on the links: {summary['routeAllKmh']} km/h")
@@ -602,7 +712,12 @@ def save_routes(path, routes, settings):
         settings
         | {
             "routes": [
-                route | {"geometry_m": round(route["geometry_m"], 1), "time_min": round(route["time_min"], 2)}
+                route
+                | {
+                    "geometry_m": round(route["geometry_m"], 1),
+                    "time_min": round(route["time_min"], 2),
+                    "trim_extra_min": round(route["trim_extra_min"], 2),
+                }
                 for route in routes
             ]
         },

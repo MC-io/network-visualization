@@ -148,29 +148,48 @@ def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
     streets = load_streets(args.streets, metro_box, args.bus_speed_profile)
     streets.print_summary()
     summary = streets.summary()
+    # Walking distances use the pedestrian network, or the drivable one if WALK_STREETS is empty
+    if args.walk_streets:
+        walk = load_streets(args.walk_streets, metro_box, network_type="walk")
+        print(f"\nWalking network - OpenStreetMap pedestrian network, simplified and undirected:")
+        print(f"  Nodes: {len(walk):,}; segments: {walk.edge_count:,}; {walk.street_km:,.0f} km")
+    else:
+        walk = streets
+        print(f"\nWalking network: WALK_STREETS is empty, so walks use the drivable streets")
+    summary |= {"walkNetwork": "walk" if args.walk_streets else "drive", "walkNodes": len(walk), "walkKm": round(walk.street_km)}
 
-    candidates, candidate_summary = tndp.candidate_nodes(blocks, streets, max_diameter_m, args.min_pop)
+    # Candidates for the blocks farther than COVERAGE on foot from every official stop; the
+    # straight-line choice is kept for the comparison only
+    _, walk_official, *_ = tndp.walk_distances(blocks, official, walk)
+    candidates, candidate_summary = tndp.candidate_nodes(
+        blocks, walk_official > args.coverage, streets, max_diameter_m, args.min_pop, "walking"
+    )
     summary |= candidate_summary
+    straight_candidates, _ = tndp.candidate_nodes(
+        blocks, [not block["covered"] for block in blocks], streets, max_diameter_m, args.min_pop, "straight line", quiet=True
+    )
 
     # The rule-based candidates against the stops added by hand (even if IGNORE_NEW_STOPS is set)
     hand_placed = load_new_stops(args.new_stops)
     compared = {
         "Official": [],
         "Rule": tndp.candidate_stops(candidates),
+        "RuleStraight": tndp.candidate_stops(straight_candidates),
         "HandPlaced": hand_placed,
     }
     labels = {
         "Official": "official stops only",
-        "Rule": f"official + {len(candidates)} rule-based candidates",
+        "Rule": f"official + {len(candidates)} candidates (by walking)",
+        "RuleStraight": f"official + {len(straight_candidates)} candidates (by straight line)",
         "HandPlaced": f"official + {len(hand_placed)} hand-placed stops",
     }
     population = np.array([block["population"] for block in blocks])
     total_population = int(population.sum())
     print(f"\nCoverage compared - population farther than {args.coverage:g} m from every stop:")
-    print(f"  {'':48} {'straight line':>24}   {'walking along streets':>24}")
+    print(f"  {'':48} {'straight line':>24}   {'walking':>24}")
     for key, extra in compared.items():
         distances, _ = nearest_stops(blocks, official + extra)
-        _, walk_m, *_ = tndp.walk_distances(blocks, official + extra, streets)
+        _, walk_m, *_ = tndp.walk_distances(blocks, official + extra, walk)
         straight = int(population[distances > args.coverage].sum())
         walking = int(population[walk_m > args.coverage].sum())
         summary[f"uncovered{key}"] = straight
@@ -194,12 +213,12 @@ def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
     zones = cluster_zones(tndp_stops, max_diameter_m)
     tndp_stops += tndp.add_candidate_zones(zones, candidates if args.candidate_rule else [], streets)
     summary["tndpOfficialStops"] = official_in_box
-    summary |= tndp.assign_blocks(blocks, tndp_stops, zones, streets, args.coverage)
+    summary |= tndp.assign_blocks(blocks, tndp_stops, zones, walk, args.coverage)
 
     # Links and route paths are found at free-flow speed; the calibration then rescales every
     # time uniformly, which doesn't change which paths are fastest
     links, dropped, components_before = tndp.candidate_links(zones, streets, args.detour_max, args.max_link_m)
-    routes, route_stats = tndp.existing_routes(official, tndp_stops, args.data, zones, links, dropped)
+    routes, route_stats = tndp.existing_routes(official, tndp_stops, args.data, zones, links, dropped, args.trim_max_slowdown)
     summary |= tndp.calibrate_speed(routes, streets, links, dropped)
     summary |= tndp.links_summary(zones, links, dropped, components_before)
     summary |= tndp.routes_summary(routes, route_stats)
@@ -217,7 +236,10 @@ def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
         "network_bus_kmh": round(streets.network_kmh, 2),
         "detour_max": args.detour_max,
         "max_link_m": args.max_link_m,
+        "trim_max_slowdown": args.trim_max_slowdown,
         "osm_downloaded": streets.downloaded,
+        "walk_network": "walk" if args.walk_streets else "drive",
+        "candidates_by": "walking",
     }
     for path, save, *data in [
         (args.zones_tndp, tndp.save_zones, zones),
@@ -318,11 +340,13 @@ SETTINGS = {
     "GRAPH": (_path, ""),
     "MAP": (_path, ""),
     "STREETS": (_path, ""),
+    "WALK_STREETS": (_path, ""),
     "BUS_SPEED_PROFILE": (_profile, "peak"),
     "CANDIDATE_RULE": (_flag, "true"),
     "MIN_POP": (_number, "200"),
     "DETOUR_MAX": (_number, "2"),
     "MAX_LINK_M": (_number, "3000"),
+    "TRIM_MAX_SLOWDOWN": (_number, "1.25"),
     "ZONES_TNDP": (_path, ""),
     "GRAPH_TNDP": (_path, ""),
     "ROUTES_EXISTING": (_path, ""),

@@ -1,6 +1,7 @@
-"""The drivable street network from OpenStreetMap, with bus travel times, for the TNDP.
+"""Street networks from OpenStreetMap for the TNDP: drivable streets with bus travel times,
+and the pedestrian network for walking distances.
 
-The network is downloaded once with OSMnx for the metro box (plus a margin) and cached as
+Each network is downloaded once with OSMnx for the metro box (plus a margin) and cached as
 GraphML. Travel times are recomputed on every load, so changing BUS_SPEED_PROFILE needs no
 new download. Times start at free-flow speed; set_speed_factor turns them into bus times
 (tndp.calibrate_speed picks the factor). See docs/street_network.md for the method and
@@ -32,17 +33,18 @@ SAMPLE_STEP_M = 10
 MIN_WEIGHT = 1e-6
 
 
-def _download(path, metro_box):
+def _download(path, metro_box, network_type):
     import osmnx as ox
 
     (north, west), (south, east) = metro_box
     margin = DOWNLOAD_MARGIN_DEG
-    print(f"Downloading the drivable street network from OpenStreetMap (takes a few minutes)...")
+    print(f"Downloading the {network_type!r} street network from OpenStreetMap (takes a few minutes)...")
     ox.settings.use_cache = False
     graph = ox.graph_from_bbox(
-        bbox=(west - margin, south - margin, east + margin, north + margin), network_type="drive", simplify=True
+        bbox=(west - margin, south - margin, east + margin, north + margin), network_type=network_type, simplify=True
     )
     graph.graph["metro_box"] = " ".join(str(c) for c in (north, west, south, east))
+    graph.graph["network_type"] = network_type
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(path).with_name(Path(path).name + ".tmp")
     ox.save_graphml(graph, tmp)
@@ -50,10 +52,12 @@ def _download(path, metro_box):
     return graph
 
 
-def load_streets(path, metro_box, speed_profile):
-    """The street network as a StreetGraph, downloading it to path the first time.
+def load_streets(path, metro_box, speed_profile=None, network_type="drive"):
+    """An OSMnx network_type ("drive" or "walk") as a StreetGraph, downloading it to path the first time.
 
-    A cached network downloaded for a different metro box is downloaded again.
+    A cached network downloaded for a different metro box or network type is downloaded
+    again. speed_profile (a BUS_SPEEDS_KMH key) gives the graph travel times; without it
+    (walking) it only has lengths.
     """
     import osmnx as ox
 
@@ -61,11 +65,11 @@ def load_streets(path, metro_box, speed_profile):
     graph = None
     if Path(path).exists():
         graph = ox.load_graphml(path)
-        if graph.graph.get("metro_box") != box_text:
-            print(f"{path} was downloaded for another metro box")
+        if graph.graph.get("metro_box") != box_text or graph.graph.get("network_type", "drive") != network_type:
+            print(f"{path} was downloaded for another metro box or network type")
             graph = None
     if graph is None:
-        graph = _download(path, metro_box)
+        graph = _download(path, metro_box, network_type)
     return StreetGraph(graph, speed_profile)
 
 
@@ -74,7 +78,8 @@ class StreetGraph:
 
     Nodes are numbered 0..n-1 (osmid holds their OpenStreetMap ids). length and time are
     symmetric scipy CSR matrices; between two nodes joined by several streets, each keeps
-    its own minimum.
+    its own minimum. Without a speed profile (the walking network) there are no times:
+    time is None.
 
     Points (stops, blocks, zones) are placed on their nearest street: locate() finds the
     street segment and how far along it the point is, and the routing methods insert the
@@ -82,12 +87,13 @@ class StreetGraph:
     not from the nearest intersection, which can be hundreds of meters away along an avenue.
     """
 
-    def __init__(self, directed, speed_profile):
+    def __init__(self, directed, speed_profile=None):
         import osmnx as ox
 
         self.profile = speed_profile
         self.downloaded = directed.graph.get("created_date")
-        self.target_kmh = BUS_SPEEDS_KMH[speed_profile]
+        timed = speed_profile is not None
+        self.target_kmh = BUS_SPEEDS_KMH[speed_profile] if timed else None
 
         # One-way streets, measured before the direction is dropped
         lengths = np.array([d["length"] for _, _, d in directed.edges(data=True)])
@@ -95,8 +101,9 @@ class StreetGraph:
         self.oneway_share = float(lengths[oneway].sum() / lengths.sum())
 
         # Free-flow speeds: maxspeed where tagged, else the mean maxspeed of the road type
-        ox.routing.add_edge_speeds(directed)
-        ox.routing.add_edge_travel_times(directed)
+        if timed:
+            ox.routing.add_edge_speeds(directed)
+            ox.routing.add_edge_travel_times(directed)
         undirected = ox.convert.to_undirected(directed)
 
         self.osmid = np.array(list(undirected.nodes))
@@ -109,28 +116,29 @@ class StreetGraph:
             u.append(index[a])
             v.append(index[b])
             length.append(d["length"])
-            seconds.append(d["travel_time"])
+            seconds.append(d["travel_time"] if timed else np.nan)
             highway.append(d["highway"] if isinstance(d["highway"], str) else d["highway"][0])
             shapes.append(np.array(d["geometry"].coords)[:, ::-1] if "geometry" in d else None)
         u, v, length, seconds, highway = np.array(u), np.array(v), np.array(length), np.array(seconds), np.array(highway)
 
         # Free-flow speeds; bus speeds are these times speed_factor (see set_speed_factor)
         self.speed_factor = 1.0
-        self.free_flow_kmh = float(length.sum() / seconds.sum() * 3.6)
-        speeds_kmh = length / seconds * 3.6
-        self._free_flow_by_type = {
-            hwy: (float(length[highway == hwy].sum() / 1000), float(length[highway == hwy].sum() / seconds[highway == hwy].sum() * 3.6))
-            for hwy in sorted(set(highway))
-        }
-        self._free_flow_min_kmh = float(speeds_kmh.min())
-        self._free_flow_max_kmh = float(speeds_kmh.max())
+        if timed:
+            self.free_flow_kmh = float(length.sum() / seconds.sum() * 3.6)
+            speeds_kmh = length / seconds * 3.6
+            self._free_flow_by_type = {
+                hwy: (float(length[highway == hwy].sum() / 1000), float(length[highway == hwy].sum() / seconds[highway == hwy].sum() * 3.6))
+                for hwy in sorted(set(highway))
+            }
+            self._free_flow_min_kmh = float(speeds_kmh.min())
+            self._free_flow_max_kmh = float(speeds_kmh.max())
         self.street_km = float(length.sum() / 1000)
         self.edge_count = len(length)
 
         self.edge_u, self.edge_v, self.edge_length, self.edge_time = u, v, length, seconds
         loop = u == v
         self.length = self._symmetric(u[~loop], v[~loop], length[~loop])
-        self.time = self._symmetric(u[~loop], v[~loop], seconds[~loop])
+        self.time = self._symmetric(u[~loop], v[~loop], seconds[~loop]) if timed else None
         self._sample_streets(shapes)
 
     def _symmetric(self, u, v, weights):

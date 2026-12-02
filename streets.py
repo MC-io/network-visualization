@@ -305,6 +305,26 @@ class StreetGraph:
         n = len(self)
         self.walk_time = coo_matrix((weights[first], (rows[first], cols[first])), shape=(n, n)).tocsr()
 
+    def tobler_between(self, points, pairs, chunk=128):
+        """Tobler walking time in seconds from point i to point j for each pair (i, j). Needs set_tobler.
+
+        Each point is placed on its nearest path; the distance from the point to the path
+        isn't counted. Returns a list in the order of pairs.
+        """
+        n = len(self)
+        graph = self._point_graph(self.walk_forward, self.walk_backward, self.walk_time, self.locate(points), None)
+        targets = {}
+        for a, b in pairs:
+            targets.setdefault(a, set()).add(b)
+        sources = sorted(targets)
+        result = {}
+        for start in range(0, len(sources), chunk):
+            part = sources[start : start + chunk]
+            for a, row in zip(part, dijkstra(graph, directed=True, indices=n + np.array(part))):
+                for b in targets[a]:
+                    result[(a, b)] = float(row[n + b])
+        return [result[pair] for pair in pairs]
+
     def tobler_to_nearest(self, sources, source_group, targets, target_group, off_street_kmh):
         """Tobler walking time in seconds from each target point to the nearest source point of its group.
 

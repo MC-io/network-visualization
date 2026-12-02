@@ -261,8 +261,9 @@ def build_tndp(args, official, new, blocks, metro_box, max_diameter_m):
 def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
     """Coarse zones for the optimizer: reports every N in N_COARSE_COMPARE and saves N_COARSE.
 
-    For N_COARSE it also reports the district exceptions and the simple (loop-free)
-    routes, and, with DEM set, the Tobler access times. Returns (summary for N_COARSE,
+    For N_COARSE it also reports the district exceptions, the simple routes, the lines and
+    their directions with one bidirectional route each, and, with DEM set, the Tobler
+    access times and the walking links between linked coarse zones. Returns (summary for N_COARSE,
     coarse.build result with map colours).
     """
     import coarse
@@ -281,7 +282,12 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
             summary |= figures | {"nCoarse": n}
     result = results[args.n_coarse]
     summary |= coarse.exceptions_summary(result)
-    summary |= coarse.simple_routes_summary(result)
+    summary |= coarse.simple_routes_summary(result["simple_routes"])
+    result["lines"], result["bidir"] = coarse.directions(
+        result["routes"], lambda routes_: coarse.simple_routes(routes_, result["edges"], result["medoids"], result["times"])
+    )
+    summary |= coarse.directions_summary(result["lines"], args.direction_overlap_min)
+    summary |= {f"bidir{k[0].upper()}{k[1:]}": v for k, v in coarse.simple_routes_summary(result["bidir"], "Bidirectional routes").items()}
 
     if args.dem:
         import dem
@@ -291,6 +297,9 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
         walk.set_tobler(elevation(np.column_stack((walk.lat, walk.lng))))
         coarse.tobler_access(result, blocks, stops, walk, args.walk_speed_kmh, float(tobler_kmh(0)))
         summary |= coarse.tobler_summary(result, blocks, walk)
+        result["walk_links"] = coarse.walk_links(result, walk, args.walk_speed_kmh)
+        centres = elevation([(z["lat"], z["lng"]) for z in result["zones"]])
+        summary |= coarse.walk_links_summary(result["walk_links"], result["zones"], centres)
 
     coarse_settings = settings | {
         "n_coarse": args.n_coarse,
@@ -301,7 +310,15 @@ def build_coarse(args, zones, links, routes, blocks, stops, walk, settings):
         "districts": "INEI district code (UBIGEO) of each census block; a fine zone takes its blocks' main district",
         "method": "constrained agglomeration: linked, same-district regions merged by least p-median travel-time cost, population cap",
     }
-    paths = (args.zones_coarse, args.graph_coarse, args.routes_coarse, args.routes_coarse_simple, args.fine_to_coarse)
+    paths = (
+        args.zones_coarse,
+        args.graph_coarse,
+        args.routes_coarse,
+        args.routes_coarse_simple,
+        args.routes_coarse_bidir,
+        args.walk_links_coarse,
+        args.fine_to_coarse,
+    )
     coarse.save(paths, result, zones, blocks, coarse_settings)
     for path in paths:
         if path:
@@ -428,6 +445,9 @@ SETTINGS = {
     "GRAPH_COARSE": (_path, ""),
     "ROUTES_COARSE": (_path, ""),
     "ROUTES_COARSE_SIMPLE": (_path, ""),
+    "ROUTES_COARSE_BIDIR": (_path, ""),
+    "DIRECTION_OVERLAP_MIN": (_number, "0.7"),
+    "WALK_LINKS_COARSE": (_path, ""),
     "FINE_TO_COARSE": (_path, ""),
     "ZONES_TNDP": (_path, ""),
     "GRAPH_TNDP": (_path, ""),

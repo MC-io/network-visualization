@@ -20,6 +20,10 @@ from json_files import save_json
 # still get a geometric medoid (the member with the smallest total travel time)
 TIE_WEIGHT = 1e-3
 
+# A zone that comes back with at most this many zones in between is a short detour, and is
+# removed from the simple routes; longer loops are split off as routes of their own
+SHORT_BOUNCE_ZONES = 2
+
 # Colours for the map's coarse zones; neighbouring zones always get different ones
 PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#7f7f7f"]
 
@@ -237,11 +241,15 @@ def coarse_routes(routes, labels, edges):
         out.append(
             {
                 "id": route["id"],
+                # A line is an agency's short name; its directions are separate route entries
+                "line": f"{(route.get('agency') or {}).get('id')}|{route['short_name']}",
                 "short_name": route["short_name"],
                 "long_name": route["long_name"],
                 "zones": visits,
                 "path": path,
                 "non_adjacent_pairs": [[a, b] for a, b in zip(visits, visits[1:]) if (a, b) not in adjacent],
+                # The route's time on its fine path, the closest to its modelled bus time
+                "fine_time_min": route["time_min"],
                 "revisited_zones": sorted(z for z in set(path) if path.count(z) > 1),
             }
         )
@@ -312,85 +320,282 @@ def build(zones, links, routes, blocks, n_coarse, cap_factor, walk_speed_kmh, mi
         "zones": coarse,
         "edges": edges,
         "routes": croutes,
-        "simple_routes": simple_routes(croutes, edges),
+        "simple_routes": simple_routes(croutes, edges, medoids, times),
         "exceptions": exceptions,
         "times": times,
     }
 
 
-def erase_loops(path):
-    """The path with every loop cut out: when a zone comes back, drop everything since its first visit.
+def remove_bounces(path, max_between=SHORT_BOUNCE_ZONES):
+    """Remove every short detour: a zone that comes back with at most max_between zones in between.
 
-    The result visits each zone once and is still a walk on the same graph: the zone
-    after the cut follows the reappearing zone, as it did in the original path.
+    The detour (the zones in between and the repeat) is dropped, so A, B, A becomes A and
+    A, B, C, A becomes A. Removing one can make another (an out-and-back spur folds up one
+    step at a time), so it repeats until none is left. The result is still a walk on the
+    same graph. Returns (path, detours removed).
     """
-    out, position = [], {}
-    for zone in path:
-        if zone in position:
-            for dropped in out[position[zone] + 1 :]:
-                del position[dropped]
-            del out[position[zone] + 1 :]
-        else:
-            position[zone] = len(out)
-            out.append(zone)
-    return out
+    path, removed = list(path), 0
+    while True:
+        cut = next(
+            ((i, j) for j in range(len(path)) for i in range(max(0, j - max_between - 1), j - 1) if path[i] == path[j]),
+            None,
+        )
+        if cut is None:
+            return path, removed
+        i, j = cut
+        del path[i + 1 : j + 1]
+        removed += 1
 
 
-def simple_routes(croutes, edges):
-    """Each coarse route path with its loops erased, and its time on the coarse graph before and after."""
+def split_loops(path, farthest):
+    """Split a path with no short detours into pieces that each visit every zone once.
+
+    At the first zone X that comes back, the loop X ... X becomes its own piece and the
+    route goes on from X without it (its short detours removed again). A closed piece,
+    one that starts and ends in the same zone, is split at its zone farthest from that
+    zone (farthest(start, zones) gives the index). No link is lost: consecutive pieces
+    meet at a zone. Pieces of a single zone (no links) are left out. Returns a list of
+    (kind, path), kind "main" or "loop", and the number of short detours removed on the way.
+    """
+    first = {}
+    for j, zone in enumerate(path):
+        if zone in first:
+            i = first[zone]
+            main, removed = remove_bounces(path[: i + 1] + path[j + 1 :])
+            pieces, more = split_loops(main, farthest)
+            return pieces + [("loop", piece) for piece in _split_closed(path[i : j + 1], farthest)], removed + more
+        first[zone] = j
+    return ([("main", path)] if len(path) > 1 else []), 0
+
+
+def _split_closed(path, farthest):
+    """A closed path (same first and last zone) as two pieces, split at its zone farthest from the start."""
+    k = 1 + farthest(path[0], path[1:-1])
+    return [path[: k + 1], path[k:]]
+
+
+def simplify_route(path, time_of, farthest):
+    """A route's coarse path as simple pieces: short detours removed, then loops split off.
+
+    Returns ([{"kind", "path", "time_min"}], detours removed).
+    """
+    path, removed = remove_bounces(path)
+    pieces, more = split_loops(path, farthest)
+    return [
+        {"kind": kind, "path": piece, "time_min": round(sum(time_of[pair] for pair in zip(piece, piece[1:])), 2)}
+        for kind, piece in pieces
+    ], removed + more
+
+
+def simple_routes(croutes, edges, medoids, times):
+    """Every route's true coarse walk as simple routes (no coarse zone twice in a route).
+
+    Returns {"routes": one entry per original route with its pieces and the time kept,
+    "pieces": the flat list of simple routes}.
+    """
     time_of = {}
     for e in edges:
         time_of[(e["a"], e["b"])] = time_of[(e["b"], e["a"])] = e["time_min"]
-    out = []
+
+    def farthest(start, zones):
+        return int(np.argmax([times[medoids[start], medoids[z]] for z in zones]))
+
+    originals, flat = [], []
     for route in croutes:
-        simple = erase_loops(route["path"])
         before = sum(time_of[pair] for pair in zip(route["path"], route["path"][1:]))
-        after = sum(time_of[pair] for pair in zip(simple, simple[1:]))
-        out.append(
+        pieces, removed = simplify_route(route["path"], time_of, farthest)
+        kept = sum(piece["time_min"] for piece in pieces)
+        for k, piece in enumerate(pieces):
+            flat.append(
+                {
+                    "id": route["id"] if len(pieces) == 1 else f"{route['id']}-{k + 1}",
+                    "route": route["id"],
+                    "line": route["line"],
+                    "short_name": route["short_name"],
+                    "long_name": route["long_name"],
+                }
+                | piece
+            )
+        originals.append(
             {
                 "id": route["id"],
+                "line": route["line"],
                 "short_name": route["short_name"],
-                "long_name": route["long_name"],
-                "path": simple,
                 "zones_before": len(route["path"]),
-                "zones_after": len(simple),
                 "time_before_min": round(before, 2),
-                "time_after_min": round(after, 2),
-                "too_short": len(simple) < 2,
+                "pieces": len(pieces),
+                "detours_removed": removed,
+                "time_kept_min": round(kept, 2),
+                "share_kept": round(kept / before, 4) if before else None,
+                "fine_time_min": round(route["fine_time_min"], 2),
+                "share_of_fine_time": round(kept / route["fine_time_min"], 4) if route["fine_time_min"] else None,
+                "too_short": not pieces,
             }
         )
-    return out
+    return {"routes": originals, "pieces": flat}
 
 
-def simple_routes_summary(result):
-    """Print and return how much erasing loops changes the routes."""
-    routes = result["simple_routes"]
-    changed = [r for r in routes if r["zones_after"] < r["zones_before"]]
-    change = np.array([r["time_after_min"] - r["time_before_min"] for r in changed])
-    share = np.array([(r["time_after_min"] - r["time_before_min"]) / r["time_before_min"] for r in changed if r["time_before_min"]])
-    removed = np.array([r["zones_before"] - r["zones_after"] for r in changed])
-    short = [r for r in routes if r["too_short"]]
+def simple_routes_summary(simple, label="Simple routes"):
+    """Print and return how the simplification changes the routes."""
+    originals, pieces = simple["routes"], simple["pieces"]
+    share = np.array([r["share_kept"] for r in originals if r["share_kept"] is not None])
+    fine_share = np.array([r["share_of_fine_time"] for r in originals if r["share_of_fine_time"] is not None])
+    fine = sum(r["fine_time_min"] for r in originals)
+    before = sum(r["time_before_min"] for r in originals)
+    kept = sum(r["time_kept_min"] for r in originals)
+    changed = [r for r in originals if r["pieces"] != 1 or r["detours_removed"]]
+    short = [r for r in originals if r["too_short"]]
     summary = {
+        "simpleRoutesBefore": len(originals),
+        "simpleRoutesAfter": len(pieces),
         "simpleRoutesChanged": len(changed),
-        "simpleZonesRemovedMedian": float(np.median(removed)) if len(changed) else 0,
-        "simpleZonesRemovedMax": int(removed.max()) if len(changed) else 0,
-        "simpleTimeChangeMedianMin": round(float(np.median(change)), 1) if len(changed) else 0,
-        "simpleTimeChangeMaxMin": round(float(change.min()), 1) if len(changed) else 0,
-        "simpleTimeChangeMedianShare": round(float(np.median(share)), 3) if len(share) else 0,
-        "simpleTimeChangeMaxShare": round(float(share.min()), 3) if len(share) else 0,
+        "simpleRoutesSplit": sum(r["pieces"] > 1 for r in originals),
+        "simpleLoopPieces": sum(p["kind"] == "loop" for p in pieces),
+        "simpleDetoursRemoved": sum(r["detours_removed"] for r in originals),
+        "simpleTimeKeptShare": round(kept / before, 4),
+        "simpleShareKeptMedian": round(float(np.median(share)), 4),
+        "simpleShareKeptMin": round(float(share.min()), 4),
+        "simpleRoutesKeeping90": int((share >= 0.9).sum()),
+        "simpleTrueWalkVsFine": round(before / fine, 3),
+        "simpleShareOfFineTotal": round(kept / fine, 4),
+        "simpleShareOfFineMedian": round(float(np.median(fine_share)), 4),
+        "simpleRoutesKeeping90OfFine": int((fine_share >= 0.9).sum()),
         "simpleRoutesTooShort": [r["short_name"] for r in short],
+        "simplePieceLength": {p: int(np.percentile([len(x["path"]) for x in pieces], q)) for p, q in (("min", 0), ("median", 50), ("max", 100))},
     }
     s = summary
-    print(f"\nSimple routes - coarse paths with every loop cut out (no coarse zone twice):")
+    print(f"\n{label} - short detours (a zone back within {SHORT_BOUNCE_ZONES} zones) removed, longer loops split off:")
     print(
-        f"  Routes changed: {len(changed)} of {len(routes)}; zones removed per changed route: median {s['simpleZonesRemovedMedian']:g}, "
-        f"max {s['simpleZonesRemovedMax']}"
+        f"  Routes: {len(originals)} before, {len(pieces)} after ({s['simpleRoutesSplit']} split, {s['simpleLoopPieces']} loop pieces); "
+        f"changed: {len(changed)}; short detours removed: {s['simpleDetoursRemoved']}"
     )
     print(
-        f"  Route time change on the coarse graph: median {s['simpleTimeChangeMedianMin']} min "
-        f"({s['simpleTimeChangeMedianShare']:.1%}), largest {s['simpleTimeChangeMaxMin']} min ({s['simpleTimeChangeMaxShare']:.1%})"
+        f"  Route time kept vs the true walks: {s['simpleTimeKeptShare']:.1%} in total; per route median {s['simpleShareKeptMedian']:.1%}, "
+        f"min {s['simpleShareKeptMin']:.1%}; routes keeping >= 90%: {s['simpleRoutesKeeping90']} of {len(share)}"
     )
+    print(
+        f"  The coarse true walks are {s['simpleTrueWalkVsFine']:.2f}x the routes' fine-level time (A-B-A bounces between zone "
+        f"centres); against that time the simple routes keep {s['simpleShareOfFineTotal']:.1%} in total, per route median "
+        f"{s['simpleShareOfFineMedian']:.1%}; routes keeping >= 90%: {s['simpleRoutesKeeping90OfFine']} of {len(fine_share)}"
+    )
+    pl = s["simplePieceLength"]
+    print(f"  Simple route length in coarse zones: min {pl['min']}, median {pl['median']}, max {pl['max']}")
     print(f"  Routes left with fewer than 2 coarse zones: {len(short)}" + (f" ({', '.join(map(str, s['simpleRoutesTooShort']))})" if short else ""))
+    return summary
+
+
+def directions(croutes, simple_of):
+    """Lines (agency + short name) with their directions, the overlap of their coarse zones, and one bidirectional route each.
+
+    The overlap of two directions is the Jaccard index of their coarse zone sets (shared /
+    all). The bidirectional route of a line is its direction with the most distinct coarse
+    zones (then the longest time, then the lowest id), simplified like the others by
+    simple_of. Returns (lines, bidirectional simple routes).
+    """
+    by_line = collections.defaultdict(list)
+    for route in croutes:
+        by_line[route["line"]].append(route)
+    lines, bidir_routes = [], []
+    for line in sorted(by_line):
+        entries = by_line[line]
+        sets = [set(route["path"]) for route in entries]
+        overlaps = [len(a & b) / len(a | b) for i, a in enumerate(sets) for b in sets[i + 1 :]]
+        chosen = max(entries, key=lambda r: (len(set(r["path"])), len(r["path"]), -entries.index(r)))
+        lines.append(
+            {
+                "line": line,
+                "short_name": entries[0]["short_name"],
+                "directions": [route["id"] for route in entries],
+                "overlap": round(min(overlaps), 3) if overlaps else None,
+                "chosen": chosen["id"],
+            }
+        )
+        bidir_routes.append(chosen)
+    return lines, simple_of(bidir_routes)
+
+
+def directions_summary(lines, threshold):
+    counts = collections.Counter(len(line["directions"]) for line in lines)
+    two = [line["overlap"] for line in lines if len(line["directions"]) == 2]
+    low = [line for line in lines if line["overlap"] is not None and line["overlap"] < threshold]
+    summary = {
+        "lines": len(lines),
+        "linesByDirections": {str(k): v for k, v in sorted(counts.items())},
+        "directionOverlap": {p: round(float(np.percentile(two, q)), 3) for p, q in (("min", 0), ("p10", 10), ("median", 50), ("max", 100))},
+        "linesLowOverlap": [line["short_name"] for line in low],
+    }
+    s = summary
+    print(f"\nDirections - lines (agency + short name) and their route entries:")
+    print(f"  Lines: {len(lines)} for {sum(len(l['directions']) for l in lines)} route entries; directions per line: {s['linesByDirections']}")
+    o = s["directionOverlap"]
+    print(f"  Two-direction lines, overlap of coarse zones (Jaccard): min {o['min']:.0%}, p10 {o['p10']:.0%}, median {o['median']:.0%}, max {o['max']:.0%}")
+    print(f"  Lines whose directions overlap under {threshold:.0%} (may need both kept): {len(low)}")
+    return summary
+
+
+def walk_links(result, walk, flat_kmh):
+    """Walking time between the centres of every two linked coarse zones, both ways.
+
+    Each centre (the medoid fine zone's point) is placed on the walk network. minutes_tobler
+    is the fastest walk with slope (walk.set_tobler) from one centre to the other;
+    distance_m is the shortest walking distance and minutes_flat that distance at flat_kmh.
+    Returns a list of {"from", "to", "minutes_tobler", "minutes_flat", "distance_m"}.
+    """
+    zones = result["zones"]
+    points = [(z["lat"], z["lng"]) for z in zones]
+    pairs = [(e["a"], e["b"]) for e in result["edges"]] + [(e["b"], e["a"]) for e in result["edges"]]
+    seconds = walk.tobler_between(points, pairs)
+    meters = walk.between(points, pairs, "length")
+    out = [
+        {
+            "from": a,
+            "to": b,
+            "minutes_tobler": round(t / 60, 2),
+            "minutes_flat": round(m / (flat_kmh * 1000 / 60), 2),
+            "distance_m": round(m, 1),
+        }
+        for (a, b), t, m in zip(pairs, seconds, meters)
+    ]
+    return sorted(out, key=lambda link: (link["from"], link["to"]))
+
+
+def walk_links_summary(links, zones, elevation_of):
+    tobler = np.array([l["minutes_tobler"] for l in links])
+    flat = np.array([l["minutes_flat"] for l in links])
+    time_of = {(l["from"], l["to"]): l["minutes_tobler"] for l in links}
+    pairs = sorted({(min(l["from"], l["to"]), max(l["from"], l["to"])) for l in links})
+    asymmetric = sorted(pairs, key=lambda p: -abs(time_of[p] - time_of[p[::-1]]))[:10]
+    summary = {
+        "walkLinks": len(links),
+        "walkLinkToblerMin": {p: round(float(np.percentile(tobler, q)), 1) for p, q in (("min", 0), ("p10", 10), ("median", 50), ("p90", 90), ("max", 100))},
+        "walkLinkFlatMin": {p: round(float(np.percentile(flat, q)), 1) for p, q in (("min", 0), ("p10", 10), ("median", 50), ("p90", 90), ("max", 100))},
+        "walkLinksUnder15Min": int((tobler <= 15).sum()),
+        "walkLinksMostAsymmetric": [],
+    }
+    for a, b in asymmetric:
+        slow, fast = ((a, b), (b, a)) if time_of[(a, b)] > time_of[(b, a)] else ((b, a), (a, b))
+        summary["walkLinksMostAsymmetric"].append(
+            {
+                "slow": list(slow),
+                "slow_min": time_of[slow],
+                "fast_min": time_of[fast],
+                # Elevation of the slow direction's end minus its start (centre to centre)
+                "rise_m": round(float(elevation_of[slow[1]] - elevation_of[slow[0]])),
+                "districts": [zones[slow[0]]["district"], zones[slow[1]]["district"]],
+            }
+        )
+    s = summary
+    t, f = s["walkLinkToblerMin"], s["walkLinkFlatMin"]
+    print(f"\nWalking links between linked coarse zones - centre to centre on the walk network, both directions:")
+    print(f"  Links: {len(links)} ({len(pairs)} pairs); within 15 min with slope: {s['walkLinksUnder15Min']}")
+    print(f"  Tobler minutes: min {t['min']}, p10 {t['p10']}, median {t['median']}, p90 {t['p90']}, max {t['max']}")
+    print(f"  Flat (5 km/h) minutes: min {f['min']}, p10 {f['p10']}, median {f['median']}, p90 {f['p90']}, max {f['max']}")
+    print(f"  Most asymmetric pairs (slower vs faster direction, min):")
+    for x in s["walkLinksMostAsymmetric"]:
+        print(
+            f"    {x['slow'][0]:>3} -> {x['slow'][1]:<3} {x['slow_min']:>6} vs {x['fast_min']:>6} back "
+            f"(rise {x['rise_m']:+.0f} m, {'/'.join(x['districts'])})"
+        )
     return summary
 
 
@@ -561,8 +766,15 @@ def map_colours(n, edges):
     return [PALETTE[colour[zone] % len(PALETTE)] for zone in range(n)]
 
 
+SIMPLE_RULE = (
+    "short detours (a zone back within 2 zones) removed; at the first zone that comes back after longer, the loop is split off "
+    "as its own route and the route goes on from that zone; a route that starts and ends in the same zone is split at its "
+    "zone farthest in travel time from that zone"
+)
+
+
 def save(paths, result, fine_zones, blocks, settings):
-    zones_path, graph_path, routes_path, simple_path, mapping_path = paths
+    zones_path, graph_path, routes_path, simple_path, bidir_path, walk_path, mapping_path = paths
     zones = result["zones"]
     if zones_path:
         save_json(
@@ -598,7 +810,29 @@ def save(paths, result, fine_zones, blocks, settings):
     if routes_path:
         save_json(settings | {"routes": result["routes"]}, routes_path)
     if simple_path:
-        save_json(settings | {"loops": "erased: when a coarse zone comes back, everything since its first visit is cut", "routes": result["simple_routes"]}, simple_path)
+        simple = result["simple_routes"]
+        save_json(settings | {"rule": SIMPLE_RULE, "routes": simple["pieces"], "originals": simple["routes"]}, simple_path)
+    if bidir_path and "bidir" in result:
+        save_json(
+            settings
+            | {
+                "rule": "one route per line: its direction with the most distinct coarse zones, simplified as in the simple routes",
+                "lines": result["lines"],
+                "routes": result["bidir"]["pieces"],
+                "originals": result["bidir"]["routes"],
+            },
+            bidir_path,
+        )
+    if walk_path and "walk_links" in result:
+        save_json(
+            settings
+            | {
+                "walk": "centre to centre of linked coarse zones on the OSM walk network; minutes_tobler with slope (Copernicus GLO-30), "
+                "minutes_flat = distance_m at walk_speed_kmh; not capped",
+                "links": result["walk_links"],
+            },
+            walk_path,
+        )
     if mapping_path:
         labels = result["labels"]
         save_json(

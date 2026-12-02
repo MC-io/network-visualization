@@ -19,7 +19,7 @@ class _Script(MacroElement):
         self.code = code
 
 
-def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=None, zone_new_stop_ids=(), summary=None, edges=None, tndp=None):
+def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=None, zone_new_stop_ids=(), summary=None, edges=None, tndp=None, coarse=None):
     """Draw the official stops (coordinates), the zones, and optionally the blocks and graph.
 
     zone_new_stop_ids are the ids of the new stops that were part of the zones, so the
@@ -27,6 +27,7 @@ def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=No
     summary holds the build_stops.py figures shown in the map's panel. edges come from
     graph.build_edges, after graph.graph_summary has set zone["graph"]. tndp is
     (zones, links, dropped) from build_stops.build_tndp, and blocks then carry their TNDP zone.
+    coarse is the coarse.build result (with "colours") from build_stops.build_coarse.
     """
     center = (
         sum(lat for lat, _ in coordinates) / len(coordinates),
@@ -57,6 +58,10 @@ def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=No
         layers["tndpDropped"] = folium.FeatureGroup(name="TNDP dropped links (red dashed, detour too long)", show=False).add_to(m)
         layers["tndpZones"] = folium.FeatureGroup(name="TNDP zones (dark green rings)", show=False).add_to(m)
         layers["tndpCandidates"] = folium.FeatureGroup(name="TNDP candidate nodes for uncovered blocks (gold)").add_to(m)
+    if coarse is not None:
+        layers["coarseBlocks"] = folium.FeatureGroup(name="Coarse zones: blocks coloured by coarse zone", show=False).add_to(m)
+        layers["coarseEdges"] = folium.FeatureGroup(name="Coarse graph edges (black)", show=False).add_to(m)
+        layers["coarseZones"] = folium.FeatureGroup(name="Coarse zone medoids (squares)", show=False).add_to(m)
     folium.LayerControl(collapsed=False).add_to(m)
 
     config = {
@@ -79,6 +84,7 @@ def draw_map(coordinates, zones, path, blocks=None, coverage_m=200, metro_box=No
         "cutOffZones": [z["id"] for z in zones if z.get("graph") == "cut_off"],
         "zoneNewStopIds": sorted(zone_new_stop_ids),
         "tndp": None if tndp is None else _tndp_config(*tndp),
+        "coarse": None if coarse is None else _coarse_config(coarse, blocks),
         "summary": summary or {},
         "coverageM": coverage_m,
         "api": "/api/new-stops",
@@ -104,4 +110,23 @@ def _tndp_config(zones, links, dropped):
         # [zone a, zone b, minutes, street meters, straight meters, reason dropped (also on links put back) or None]
         "links": [link(l) + [l.get("reason")] for l in links],
         "dropped": [link(l) + [l["reason"]] for l in dropped],
+    }
+
+
+def _coarse_config(coarse, blocks):
+    labels = coarse["labels"]
+    return {
+        # [lat, lng, id, district, population, fine zones, mean walk minutes, max minutes to the medoid, colour]
+        "zones": [
+            [
+                z["lat"], z["lng"], z["id"], z["district"], z["population"], len(z["fine_zones"]),
+                None if z["mean_walk_min"] is None else round(z["mean_walk_min"], 1),
+                round(z["max_time_to_medoid_min"], 1), colour,
+            ]
+            for z, colour in zip(coarse["zones"], coarse["colours"])
+        ],
+        # [zone a, zone b, minutes between medoids, fine links between them]
+        "edges": [[e["a"], e["b"], round(e["time_min"], 1), e["fine_links"]] for e in coarse["edges"]],
+        # Coarse zone of each block, in the order of CONFIG.blocks
+        "blockZone": [int(labels[b["home_zone"]]) for b in blocks],
     }

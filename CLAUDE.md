@@ -9,6 +9,7 @@ Thesis scripts for building the node set of a public-transport graph for Arequip
 There are two sets of outputs:
 - `nodes.json` / `graph.json` describe the **existing** route network (edges only where routes run, in meters).
 - `zones_tndp.json` / `graph_tndp.json` / `routes_existing.json` are the TNDP inputs on the OpenStreetMap street network: where buses *could* run, in bus minutes, with the existing routes as one solution. `docs/street_network.md` documents their method, assumptions and the latest figures; update it when results change.
+- `zones_coarse.json` / `graph_coarse.json` / `routes_existing_coarse.json` / `fine_to_coarse.json` are the coarse layer for the optimizer (~125 zones grouped from the fine ones). `docs/coarse_zoning.md` documents them the same way.
 
 ## Commands
 
@@ -30,7 +31,7 @@ python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # op
 ```
 
 `build_stops.py` settings live in `.env`, which documents each key.
-- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, WALK_STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, MAX_LINK_M, TRIM_MAX_SLOWDOWN, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`.
+- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, WALK_STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, MAX_LINK_M, TRIM_MAX_SLOWDOWN, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`, and for the coarse step `N_COARSE, N_COARSE_COMPARE, COARSE_POP_CAP, WALK_SPEED_KMH, ZONES_COARSE, GRAPH_COARSE, ROUTES_COARSE, FINE_TO_COARSE`.
 - An empty path turns that step off, and relative paths resolve against the `.env` file's folder.
 - Unknown keys or bad values stop the run with an error.
 - The parsing is in `build_stops.load_settings` (with the `SETTINGS` table of parsers and defaults) and `env_file.read_env`, with no python-dotenv dependency.
@@ -60,6 +61,8 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - `MANZANA_ID` is **not unique** (188 distinct values across ~24.6k rows), so it's only useful as a display label.
   - `LLAVE_MZS` was meant as the unique key, but Excel mangled most values into scientific notation.
   - So `blocks.load_blocks` gives each block `"row"`, its 0-based data row, which is the block key in `block_rows`.
+  - `UBIGEO` is the block's INEI district code (Excel dropped the leading zero); `load_blocks` gives it as `"district"`, e.g. `"040104"`.
+- `zones_coarse.json`: settings plus `zones: [{"id", "lat", "lng", "medoid" (fine zone id), "district", "fine_zones", "population", "block_rows", "max_time_to_medoid_min", "mean_walk_m", "mean_walk_min"}]`. `graph_coarse.json`: `nodes`, `edges: [{"a", "b", "time_min", "fine_links"}]`. `routes_existing_coarse.json`: `routes: [{"id", "short_name", "long_name", "zones", "path", "non_adjacent_pairs", "revisited_zones"}]`. `fine_to_coarse.json`: `fine_to_coarse`, `fine_district`, and `blocks: [[row, district, TNDP fine zone, fine zone it counts in, coarse zone]]`.
 - `new_stops.json` holds the hand-added stops: `[{"id", "lat", "lng", "created"}]`.
 
 ## Architecture
@@ -106,6 +109,11 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 - `existing_routes`: zone sequences per route direction. Pairs with no direct link are filled with the fastest chain of links in `path`; `routes_summary` reports expanded routes and zone revisits.
 - `_fill_route` trims A-B-A bounces that only the filling makes. Chains are shortest paths, so B is always one of the route's own stops and the inserted zone is an outer A. The trim re-fills that gap avoiding A (networkx `restricted_view`), only if the new chain is at most `TRIM_MAX_SLOWDOWN` × the gap's fastest chain; most bounces have no cheap way around and stay. Bounces in the route's own stop order are never touched. Trimming happens before `calibrate_speed`, which uses the trimmed times.
 
+**Coarse zoning (`coarse.py`, driven by `build_stops.build_coarse` at the end of `build_tndp` when `N_COARSE` > 0)**
+- Districts come from the blocks' INEI `UBIGEO`, not polygons: the only scriptable INEI polygons (`juaneladio/peru-geojson`, simplified) put 13% of blocks in the wrong district. A fine zone takes its blocks' main district (`assign_districts`); blocks of another district are re-homed to the nearest-on-foot fine zone of their own district (`home_zone`, `home_walk_m`), so district totals add up exactly (asserted).
+- `regionalise`: deterministic agglomeration. Only linked (`graph_tndp` edges), same-district regions merge; the pair with the least increase in population x travel time to the region medoid (p-median) goes first; merges over `COARSE_POP_CAP` x mean population wait until nothing else is left; ties by medoid time, then ids. No scikit-learn/spopt (not installed, and they don't fit travel time + population weights).
+- Every N in `N_COARSE_COMPARE` is built and reported; only `N_COARSE` is saved and drawn. Coarse route `path` sequences are walks on the coarse graph; most route revisits come from district boundaries along avenues.
+
 **Coverage and demand use the real stop positions, never zone points**
 - Moving stops to zone points would wrongly uncover blocks, and the result would depend on the threshold.
 - Demand (`assign_demand`): each block within `COVERAGE` of a stop is given to that nearest stop's zone, using official + new stops. `zone["population"]` is the sum of its blocks.
@@ -128,12 +136,13 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - with `GRAPH` set: `edges` as `[from, to, meanDistanceM, routeCount]`, plus `noEdgeZones` and `cutOffZones` (from `zone["graph"]`, set by `graph_summary`). They are drawn as straight arrows between zone points (arrowhead mid-edge, shifted right of travel so the two directions separate) and as rings around the problem zones;
   - `zoneNewStopIds`, `coverageM` and the API path;
   - with `STREETS` set, `tndp` (`zones`, `links`, `dropped` from `map_stops._tndp_config`), drawn as the TNDP layers (all but the candidates start hidden). Blocks then also carry their TNDP zone and walk distance, for their tooltips;
+  - with `N_COARSE` set, `coarse` (`map_stops._coarse_config`: zones with a colour from `coarse.map_colours`, edges, and each block's coarse zone), drawn as three hidden layers: blocks coloured by coarse zone, coarse edges, medoid squares;
   - `summary`, the build figures from `zone_summary` + `assign_demand` + `graph_summary` (+ `metroBox`), shown at the top of the panel.
 - `CONFIG` is JSON written into the page, followed by the JS file's contents, via the `_Script` `MacroElement`, so it runs after the map objects exist.
 - Because the JS is embedded at build time, edits to `map_editor.js` need a rebuild of `stops.html`.
 - Canvas gotchas:
   - Blocks and official stops must share the map's single canvas (`prefer_canvas=True`). Extra panes or canvas renderers stack on top of each other and swallow clicks and tooltips on the layers below.
-  - Draw order, bottom to top: blocks, graph edges, TNDP links, dropped TNDP links, stop-to-zone lines, stops, zone rings, TNDP zone rings, candidate nodes, problem rings. A recoloured block gets moved between layer groups, which re-adds it on top, so it's pushed back with `bringToBack()`.
+  - Draw order, bottom to top: blocks, coarse-coloured blocks, graph edges, TNDP links, dropped TNDP links, coarse edges, stop-to-zone lines, stops, zone rings, TNDP zone rings, candidate nodes, problem rings (coarse medoids are HTML markers, above the canvas). A recoloured block gets moved between layer groups, which re-adds it on top, so it's pushed back with `bringToBack()`.
   - Switching a layer back on in the layer list also draws it on top, so an `overlayadd` handler restores the order (`stackOrder`).
   - New stops are `L.marker` with a `divIcon` (HTML, above the canvas) and `bubblingMouseEvents: false`.
 - Double-click zoom is disabled because map clicks open the "add stop" confirm dialog.

@@ -1,0 +1,8 @@
+# Python 3.13. pip install -r requirements.txt
+requests>=2.32        # download.py, dem.py
+folium>=0.20          # the map (brings branca)
+numpy>=2.0
+scipy>=1.14
+osmnx>=2.0,<3         # street networks (brings networkx, geopandas, shapely)
+networkx>=3.4         # constrained shortest paths in tndp.py
+rasterio>=1.4         # Copernicus DEM tiles in dem.py

@@ -2,4 +2,6 @@ __pycache__/
 # OpenStreetMap street network cache (46 MB), downloaded by build_stops.py
 data/streets_drive.graphml
 data/streets_walk.graphml
+# Copernicus DEM GLO-30 tiles (40 MB each), downloaded by dem.py / build_stops.py
+data/dem/
 *.tmp

@@ -29,6 +29,11 @@ DOWNLOAD_MARGIN_DEG = 0.01
 # Points along every street are sampled at most this far apart to find the nearest street
 SAMPLE_STEP_M = 10
 
+def tobler_kmh(slope):
+    """Tobler's hiking function: walking speed in km/h on a slope (rise / run, signed)."""
+    return 6 * np.exp(-3.5 * np.abs(np.asarray(slope) + 0.05))
+
+
 # Weights must be positive: scipy's shortest-path routines skip explicit zero entries
 MIN_WEIGHT = 1e-6
 
@@ -225,38 +230,159 @@ class StreetGraph:
         With pendant, each point also gets a node n + k + i linked to n + i by the point's
         distance to the street, so routes start and end at the point itself.
         """
+        full = self.edge_length if weight == "length" else self.edge_time
+        return self._point_graph(
+            full, full, self.length if weight == "length" else self.time, located, located.distance_m if pendant else None
+        )
+
+    def _point_graph(self, forward, backward, streets, located, pendant):
+        """Directed CSR of the street graph with each located point inserted on its street as node n + i.
+
+        forward and backward are each street segment's weight from edge_u to edge_v and
+        back; streets is the matching n x n matrix (streets[i, j]: weight from i to j). A
+        point at fraction f of its segment splits it: u -> point weighs f x forward, point
+        -> u f x backward, and so on. pendant, if given, holds a weight per point for an
+        extra node n + k + i linked both ways to n + i, so routes start and end at the
+        point itself.
+        """
         n, k = len(self), len(located.edge)
-        edge = located.edge
-        full = (self.edge_length if weight == "length" else self.edge_time)[edge]
-        at = located.fraction * full
+        edge, f = located.edge, located.fraction
+        fwd, bwd = forward[edge], backward[edge]
         u, v = self.edge_u[edge], self.edge_v[edge]
         point = n + np.arange(k)
         loop = u == v
-        rows = [point, point[~loop]]
-        cols = [u, v[~loop]]
         # On a loop both ends are the same node: keep the shorter way round
-        weights = [np.where(loop, np.minimum(at, full - at), at), (full - at)[~loop]]
+        rows = [u, point, point[~loop], v[~loop]]
+        cols = [point, u, v[~loop], point[~loop]]
+        weights = [
+            np.where(loop, np.minimum(f * fwd, (1 - f) * bwd), f * fwd),
+            np.where(loop, np.minimum(f * bwd, (1 - f) * fwd), f * bwd),
+            ((1 - f) * fwd)[~loop],
+            ((1 - f) * bwd)[~loop],
+        ]
         # Points on the same street segment are also linked to their neighbours along it
-        order = np.lexsort((at, edge))
+        order = np.lexsort((f, edge))
         same = edge[order][1:] == edge[order][:-1]
-        rows.append(point[order][:-1][same])
-        cols.append(point[order][1:][same])
-        weights.append(np.diff(at[order])[same])
-        if pendant:
-            rows.append(n + k + np.arange(k))
-            cols.append(point)
-            weights.append(located.distance_m)
+        first, second = point[order][:-1][same], point[order][1:][same]
+        step = np.diff(f[order])[same]
+        rows += [first, second]
+        cols += [second, first]
+        weights += [step * fwd[order][1:][same], step * bwd[order][1:][same]]
+        if pendant is not None:
+            rows += [n + k + np.arange(k), point]
+            cols += [point, n + k + np.arange(k)]
+            weights += [pendant, pendant]
         rows, cols = np.concatenate(rows), np.concatenate(cols)
         weights = np.maximum(np.concatenate(weights), MIN_WEIGHT)
-        size = n + k * (2 if pendant else 1)
-        streets = (self.length if weight == "length" else self.time).tocoo()
+        size = n + k * (2 if pendant is not None else 1)
+        streets = streets.tocoo()
         return coo_matrix(
-            (
-                np.concatenate((streets.data, weights, weights)),
-                (np.concatenate((streets.row, rows, cols)), np.concatenate((streets.col, cols, rows))),
-            ),
+            (np.concatenate((streets.data, weights)), (np.concatenate((streets.row, rows)), np.concatenate((streets.col, cols)))),
             shape=(size, size),
         ).tocsr()
+
+    def set_tobler(self, node_elevation_m):
+        """Walking times in seconds by Tobler's hiking function, per direction of each segment.
+
+        A segment's slope is s = (elevation at edge_v - elevation at edge_u) / length, and
+        walking speed v = 6 exp(-3.5 |s + 0.05|) km/h, so uphill and downhill differ.
+        Sets walk_forward and walk_backward (seconds, edge_u to edge_v and back), and
+        walk_time, the directed n x n matrix keeping the fastest segment per ordered pair.
+        """
+        self.elevation = np.asarray(node_elevation_m, dtype=float)
+        slope = (self.elevation[self.edge_v] - self.elevation[self.edge_u]) / np.maximum(self.edge_length, MIN_WEIGHT)
+        slope = np.where(self.edge_u == self.edge_v, 0.0, slope)
+        self.edge_slope = slope
+        self.walk_forward = self.edge_length / (tobler_kmh(slope) / 3.6)
+        self.walk_backward = self.edge_length / (tobler_kmh(-slope) / 3.6)
+        loop = self.edge_u == self.edge_v
+        u, v = self.edge_u[~loop], self.edge_v[~loop]
+        rows, cols = np.concatenate((u, v)), np.concatenate((v, u))
+        weights = np.maximum(np.concatenate((self.walk_forward[~loop], self.walk_backward[~loop])), MIN_WEIGHT)
+        order = np.lexsort((weights, cols, rows))
+        rows, cols, weights = rows[order], cols[order], weights[order]
+        first = np.concatenate(([True], (np.diff(rows) != 0) | (np.diff(cols) != 0)))
+        n = len(self)
+        self.walk_time = coo_matrix((weights[first], (rows[first], cols[first])), shape=(n, n)).tocsr()
+
+    def tobler_between(self, points, pairs, chunk=128):
+        """Tobler walking time in seconds from point i to point j for each pair (i, j). Needs set_tobler.
+
+        Each point is placed on its nearest path; the distance from the point to the path
+        isn't counted. Returns a list in the order of pairs.
+        """
+        n = len(self)
+        graph = self._point_graph(self.walk_forward, self.walk_backward, self.walk_time, self.locate(points), None)
+        targets = {}
+        for a, b in pairs:
+            targets.setdefault(a, set()).add(b)
+        sources = sorted(targets)
+        result = {}
+        for start in range(0, len(sources), chunk):
+            part = sources[start : start + chunk]
+            for a, row in zip(part, dijkstra(graph, directed=True, indices=n + np.array(part))):
+                for b in targets[a]:
+                    result[(a, b)] = float(row[n + b])
+        return [result[pair] for pair in pairs]
+
+    def walk_times_to(self, destinations, origins, origins_of, off_street_kmh, chunk=16):
+        """Walking time with slope and walking distance from origin points to each destination point.
+
+        Needs set_tobler. origins_of[d] lists the indices of the origins wanted for
+        destination d. Both measures include the straight legs between each point and its
+        path; on those legs Tobler time uses off_street_kmh. Returns (seconds, meters), each
+        a dict d -> array in the order of origins_of[d].
+        """
+        n, dn = len(self), len(destinations)
+        located = self.locate(list(destinations) + list(origins))
+        k = len(located.edge)
+        # Reversed, so one search from a destination gives every origin's time to it
+        tobler = self._point_graph(
+            self.walk_forward, self.walk_backward, self.walk_time, located, located.distance_m / (off_street_kmh / 3.6)
+        ).T.tocsr()
+        length = self._with_points("length", located, pendant=True)
+        seconds, meters = {}, {}
+        wanted = [d for d in range(dn) if len(origins_of.get(d, ()))]
+        for start in range(0, len(wanted), chunk):
+            part = wanted[start : start + chunk]
+            indices = n + k + np.array(part)
+            times = dijkstra(tobler, directed=True, indices=indices)
+            distances = dijkstra(length, directed=False, indices=indices)
+            for row, d in enumerate(part):
+                ends = n + k + dn + np.asarray(origins_of[d])
+                seconds[d], meters[d] = times[row, ends], distances[row, ends]
+        return seconds, meters
+
+    def tobler_to_nearest(self, sources, source_group, targets, target_group, off_street_kmh):
+        """Tobler walking time in seconds from each target point to the nearest source point of its group.
+
+        Needs set_tobler. The straight legs between a point and its street are walked at
+        off_street_kmh (no slope is known there). One search per group, from its sources,
+        on the reversed graph, so times run from target to source. Returns (seconds per
+        target, index into sources per target).
+        """
+        n, s = len(self), len(sources)
+        located = self.locate(list(sources) + list(targets))
+        k = len(located.edge)
+        graph = self._point_graph(
+            self.walk_forward, self.walk_backward, self.walk_time, located, located.distance_m / (off_street_kmh / 3.6)
+        )
+        reverse = graph.T.tocsr()
+        source_group, target_group = np.asarray(source_group), np.asarray(target_group)
+        seconds = np.full(k - s, np.inf)
+        nearest = np.full(k - s, -1)
+        for group in np.unique(target_group):
+            group_sources = np.flatnonzero(source_group == group)
+            group_targets = np.flatnonzero(target_group == group)
+            if not len(group_sources):
+                continue
+            time, _, source = dijkstra(
+                reverse, directed=True, indices=n + k + group_sources, min_only=True, return_predecessors=True
+            )
+            ends = n + k + s + group_targets
+            seconds[group_targets] = time[ends]
+            nearest[group_targets] = np.where(source[ends] >= 0, source[ends] - n - k, -1)
+        return seconds, nearest
 
     def walk_to_nearest(self, sources, targets):
         """Walking distance in meters from each target point to the nearest source point.

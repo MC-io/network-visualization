@@ -101,7 +101,7 @@ def _tndp_config(zones, links, dropped):
             ]
             for z in zones
         ],
-        # [zone a, zone b, minutes, street meters, straight meters] (+ put back) / reason
-        "links": [link(l) + [bool(l.get("reinstated"))] for l in links],
+        # [zone a, zone b, minutes, street meters, straight meters, reason dropped (also on links put back) or None]
+        "links": [link(l) + [l.get("reason")] for l in links],
         "dropped": [link(l) + [l["reason"]] for l in dropped],
     }

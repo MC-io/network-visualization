@@ -29,7 +29,7 @@ python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # op
 ```
 
 `build_stops.py` settings live in `.env`, which documents each key.
-- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`.
+- The keys are `DATA, THRESHOLD, NO_MERGE, BLOCKS, COVERAGE, METRO_BOX, NEW_STOPS, IGNORE_NEW_STOPS, NODES, GRAPH, MAP`, and for the TNDP step `STREETS, BUS_SPEED_PROFILE, CANDIDATE_RULE, MIN_POP, DETOUR_MAX, MAX_LINK_M, ZONES_TNDP, GRAPH_TNDP, ROUTES_EXISTING`.
 - An empty path turns that step off, and relative paths resolve against the `.env` file's folder.
 - Unknown keys or bad values stop the run with an error.
 - The parsing is in `build_stops.load_settings` (with the `SETTINGS` table of parsers and defaults) and `env_file.read_env`, with no python-dotenv dependency.
@@ -52,8 +52,8 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
   - Node ids are the zone ids of `nodes.json`.
   - Each `routes` entry is one pass of a route over the edge, with the stops its distance was measured between.
 - `zones_tndp.json` (output of `ZONES_TNDP`): the run's settings plus `zones: [{"id", "kind": "official"|"hand_placed"|"candidate", "lat", "lng", "street": {"node", "edge": [u, v], "fraction"}, "snap_m", "diameter_m", "population", "mean_walk_m", "stops", "block_rows", "candidate"?}]`. `street` holds OSM node ids. Zone ids are their own id space, not those of `nodes.json`.
-- `graph_tndp.json` (output of `GRAPH_TNDP`): settings, `directed: false`, `speed_by_road_type`, `nodes`, `edges: [{"a", "b", "time_min", "street_m", "straight_m", "reinstated"?}]` with `a < b`, and `dropped_edges` (same, plus `reason`).
-- `routes_existing.json` (output of `ROUTES_EXISTING`): settings plus `routes: [{"id", "short_name", "long_name", "agency", "zones", "path", "time_min", "geometry_m", "stops_outside_box", "segments_without_link", "unreachable_segments"}]`. `zones` is the visit order, and `path` is a walk on the graph's edges.
+- `graph_tndp.json` (output of `GRAPH_TNDP`): settings, `directed: false`, `speed_by_road_type`, `nodes`, `edges: [{"a", "b", "time_min", "street_m", "straight_m", "reinstated"?, "reason"?}]` with `a < b` (reinstated links keep the reason they were dropped for), and `dropped_edges` (same, plus `reason`).
+- `routes_existing.json` (output of `ROUTES_EXISTING`): settings plus `routes: [{"id", "short_name", "long_name", "agency", "zones", "path", "expanded", "revisited_zones", "time_min", "geometry_m", "stops_outside_box", "segments_without_link", "unreachable_segments"}]`. `zones` is the visit order, and `path` is a walk on the graph's edges (not always a simple path: see `revisited_zones`).
 - `data/streets_drive.graphml` (the `STREETS` cache, 46 MB) is git-ignored. It records the metro box it was downloaded for, and is downloaded again if the box changes.
 - `centorids_blocks.csv` (filename typo is real): `X` = longitude, `Y` = latitude, `T_TOTAL` = population, `MANZANA_ID` = block label.
   - `MANZANA_ID` is **not unique** (188 distinct values across ~24.6k rows), so it's only useful as a display label.
@@ -89,7 +89,8 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 
 **Street network (`streets.py`)**
 - `load_streets` reads the GraphML cache (or downloads with `ox.graph_from_bbox(network_type="drive")`, the metro box plus ~1 km), and builds a `StreetGraph`.
-- Speeds come from `ox.routing.add_edge_speeds` (`maxspeed` or the road type's mean), then every street's time is divided by one factor so total length / total time equals the PMUS bus speed (`BUS_SPEEDS_KMH`).
+- Speeds come from `ox.routing.add_edge_speeds` (`maxspeed` or the road type's mean). `StreetGraph` starts at free-flow speed (`speed_factor` 1); `set_speed_factor` divides every time by one factor.
+- The factor is calibrated on the **existing routes**, not the whole network (`tndp.calibrate_speed`, the user's choice): the routes inside the box must average the PMUS speed (`BUS_SPEEDS_KMH`), as length along their route lines / time on their link paths. So `build_tndp` finds links and route paths at free flow, calibrates, then rescales every `time_min` and prints the link and route reports. Uniform scaling doesn't change which paths are fastest.
 - The graph is undirected; `length` and `time` are symmetric scipy CSR matrices (min per node pair).
 - **Points are placed on the nearest street, not the nearest node** (`locate`, from samples every 10 m along each street). Routing methods (`between`, `walk_to_nearest`) insert the points as extra nodes on their street segment (`_with_points`). Nearest-node snapping was tried first and was wrong: simplified-graph nodes can be ~500 m apart along avenues, so links got dropped and zones cut off.
 - Shortest paths use `scipy.sparse.csgraph.dijkstra`, not networkx.
@@ -98,8 +99,9 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 - `candidate_nodes`: blocks not covered by official stops are clustered by complete linkage at the threshold. Groups with more than `MIN_POP` people get a candidate at the population-weighted medoid, placed on its street.
 - The TNDP's stops are official stops inside `METRO_BOX` (copies, so `cluster_zones` can set their own `zone`), plus the hand-placed ones if `CANDIDATE_RULE=false`. `add_candidate_zones` appends one zone per candidate.
 - `assign_blocks`: every block goes to the zone of the stop it can walk to in the shortest distance (multi-source Dijkstra on the drivable streets). Blocks more than `WALK_SNAP_MAX_M` from any street use the straight line instead.
-- `candidate_links`: Delaunay neighbours, weighted by fastest bus time. A link is dropped if its shortest street distance is more than `DETOUR_MAX` × the straight line. Dropped links that join separate groups are then put back, least detour first, and marked `reinstated`.
-- `existing_routes`: zone sequences per route direction. Pairs with no direct link are expanded through the fastest chain of links in `path`.
+- `walk_distances` is the shared walking measure, used by `assign_blocks` and by the coverage comparison in `build_tndp` (straight line and walking, for official only, + candidates, + hand-placed).
+- `candidate_links`: Delaunay neighbours, weighted by fastest bus time. A link is dropped if it is longer than `MAX_LINK_M` in a straight line, or if its shortest street distance is more than `DETOUR_MAX` × the straight line. Dropped links that join separate groups are then put back, fastest first, and marked `reinstated`.
+- `existing_routes`: zone sequences per route direction. Pairs with no direct link are filled with the fastest chain of links in `path`; `routes_summary` reports expanded routes and zone revisits.
 
 **Coverage and demand use the real stop positions, never zone points**
 - Moving stops to zone points would wrongly uncover blocks, and the result would depend on the threshold.

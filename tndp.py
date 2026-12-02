@@ -19,6 +19,9 @@ from json_files import load_json, save_json
 # straight-line distance instead of walking distance along the streets
 WALK_SNAP_MAX_M = 200
 
+NO_PATH = "no street path"
+NOT_NEIGHBOURS = "not Delaunay neighbours (other zones lie between them)"
+
 
 def _percentiles(values, digits=1):
     values = np.asarray(values, dtype=float)
@@ -132,24 +135,35 @@ def add_candidate_zones(zones, candidates, streets):
     return stops
 
 
-def assign_blocks(blocks, stops, zones, streets, coverage_m):
-    """Give every block to the zone of its nearest stop by walking distance along the streets.
+def walk_distances(blocks, stops, streets):
+    """Walking distance in meters from each block to its nearest stop location.
 
-    A block's walk is: straight to its nearest street, along the streets, then straight from
-    the street to the stop. Blocks farther than WALK_SNAP_MAX_M from every street use the
-    straight-line distance to the nearest stop instead. Sets on each block
-    "tndp_zone", "walk_m" and "walk" ("street" or "straight"); on each zone "population",
-    "block_rows" and "mean_walk_m" (population-weighted, None without population).
+    A walk goes straight to the block's nearest street, along the streets, then straight
+    from the street to the stop. Blocks farther than WALK_SNAP_MAX_M from every street use
+    the straight-line distance to the nearest stop instead. Returns (distinct stop
+    locations, walk_m, index of the location walked to, by_street, index of the nearest
+    location in a straight line).
     """
     locations = sorted({(stop["lat"], stop["lng"]) for stop in stops})
-    zone_of_location = {(stop["lat"], stop["lng"]): stop["zone"] for stop in stops}
     block_points = [(block["lat"], block["lng"]) for block in blocks]
     walk_m, source, block_snap_m = streets.walk_to_nearest(locations, block_points)
     straight_m, straight_source = cKDTree(to_xyz(locations)).query(to_xyz(block_points))
-    straight_m = ground_m(straight_m)
     by_street = (block_snap_m <= WALK_SNAP_MAX_M) & np.isfinite(walk_m)
-    walk_m = np.where(by_street, walk_m, straight_m)
+    walk_m = np.where(by_street, walk_m, ground_m(straight_m))
     source = np.where(by_street, source, straight_source)
+    return locations, walk_m, source, by_street, straight_source
+
+
+def assign_blocks(blocks, stops, zones, streets, coverage_m):
+    """Give every block to the zone of its nearest stop by walking distance along the streets.
+
+    The walk is measured as in walk_distances. Sets on each block
+    "tndp_zone", "walk_m" and "walk" ("street" or "straight"); on each zone "population",
+    "block_rows" and "mean_walk_m" (population-weighted, None without population).
+    """
+    zone_of_location = {(stop["lat"], stop["lng"]): stop["zone"] for stop in stops}
+    locations, walk_m, source, by_street, straight_source = walk_distances(blocks, stops, streets)
+    block_points = [(block["lat"], block["lng"]) for block in blocks]
 
     for zone in zones:
         zone["population"] = 0
@@ -216,15 +230,16 @@ def _components(n, links):
     return connected_components(coo_matrix((np.ones(len(links)), (a, b)), shape=(n, n)), directed=False)
 
 
-def candidate_links(zones, streets, detour_max):
+def candidate_links(zones, streets, detour_max, max_link_m):
     """Undirected links between neighbouring zones, weighted by bus travel time along the streets.
 
     Neighbours are the pairs joined in the Delaunay triangulation of the zone points. A
-    link's time is the fastest street path between the two zones' points on their streets;
-    it is dropped if the shortest street path is more than detour_max times the
-    straight-line distance (rivers, ravines), or if there is no street path. Dropped links
-    that would leave zones cut off are then put back, least detour first, until no more
-    groups can be joined (they get "reinstated": True).
+    link's time is the fastest street path between the two zones' points on their streets.
+    A link is dropped if there is no street path, if its straight-line length is over
+    max_link_m (0: no limit), or if its shortest street path is more than detour_max times
+    the straight line (rivers, ravines). Dropped links that would leave zones cut off are
+    then put back, fastest first, until no more groups can be joined; they keep their
+    "reason" and get "reinstated": True.
     Returns (links, dropped, components before reinstating), each link
     {"a", "b", "time_min", "street_m", "straight_m"} with a < b, plus "reason" on dropped ones.
     """
@@ -245,13 +260,15 @@ def candidate_links(zones, streets, detour_max):
     for (a, b), distance, time in zip(pairs, street_m, seconds):
         link = {"a": a, "b": b, "time_min": time / 60, "street_m": distance, "straight_m": float(ground_m(np.linalg.norm(xyz[a] - xyz[b])))}
         if not np.isfinite(distance):
-            dropped.append(link | {"reason": "no street path"})
+            dropped.append(link | {"reason": NO_PATH})
+        elif max_link_m and link["straight_m"] > max_link_m:
+            dropped.append(link | {"reason": f"straight line over {max_link_m / 1000:g} km"})
         elif distance > detour_max * link["straight_m"]:
             dropped.append(link | {"reason": f"street distance over {detour_max:g}x straight line"})
         else:
             links.append(link)
 
-    # Put back the least-detour dropped link between any two groups the kept links don't join
+    # Put back the fastest dropped link between any two groups the kept links don't join
     components_before, _ = _components(len(zones), links)
 
     def find(i):
@@ -264,11 +281,11 @@ def candidate_links(zones, streets, detour_max):
     for link in links:
         group[find(link["a"])] = find(link["b"])
     still_dropped = []
-    for link in sorted(dropped, key=lambda link: link["street_m"] / link["straight_m"]):
+    for link in sorted(dropped, key=lambda link: link["time_min"]):
         a, b = find(link["a"]), find(link["b"])
         if a != b and np.isfinite(link["street_m"]):
             group[a] = b
-            links.append({key: value for key, value in link.items() if key != "reason"} | {"reinstated": True})
+            links.append(link | {"reinstated": True})
         else:
             still_dropped.append(link)
     links.sort(key=lambda link: (link["a"], link["b"]))
@@ -276,7 +293,7 @@ def candidate_links(zones, streets, detour_max):
     return links, still_dropped, components_before
 
 
-def links_summary(zones, links, dropped, components_before, detour_max):
+def links_summary(zones, links, dropped, components_before):
     """Print and return the connectivity, degrees and travel times of the candidate links."""
     n = len(zones)
     components, component = _components(n, links)
@@ -291,15 +308,17 @@ def links_summary(zones, links, dropped, components_before, detour_max):
     for zone in zones:
         zone["link_component"] = "main" if component[zone["id"]] == largest else "cut_off"
 
-    reinstated = sum(bool(link.get("reinstated")) for link in links)
+    reinstated = [link for link in links if link.get("reinstated")]
+    reasons = sorted({link["reason"] for link in dropped + reinstated})
     summary = {
         "tndpZones": n,
         "tndpCandidateZones": sum(zone["kind"] == "candidate" for zone in zones),
         "tndpLinks": len(links),
         "tndpDelaunayPairs": len(links) + len(dropped),
-        "tndpDropped": len(dropped) + reinstated,
-        "tndpDroppedNoPath": sum(link["reason"] == "no street path" for link in dropped),
-        "tndpReinstated": reinstated,
+        "tndpDropped": len(dropped) + len(reinstated),
+        "tndpDroppedByReason": {reason: sum(link["reason"] == reason for link in dropped + reinstated) for reason in reasons},
+        "tndpReinstated": len(reinstated),
+        "tndpReinstatedByReason": {reason: sum(link["reason"] == reason for link in reinstated) for reason in reasons},
         "tndpComponentsBeforeReinstating": int(components_before),
         "tndpComponents": int(components),
         "tndpComponentSizes": [int(size) for size in sizes[:10]],
@@ -314,12 +333,10 @@ def links_summary(zones, links, dropped, components_before, detour_max):
     t = s["tndpLinkTimeMin"]
     print(f"\nTNDP candidate links - Delaunay neighbours, weighted by bus travel time along the streets:")
     print(f"  Zones: {n:,} ({s['tndpCandidateZones']:,} candidates); Delaunay pairs: {s['tndpDelaunayPairs']:,}")
-    print(
-        f"  Dropped: {s['tndpDropped']:,} with street distance over {detour_max:g}x the straight line"
-        + (f" ({s['tndpDroppedNoPath']:,} with no street path)" if s["tndpDroppedNoPath"] else "")
-        + f", leaving {components_before:,} connected groups"
-    )
-    print(f"  Put back to join the groups: {reinstated:,} (least detour first); links: {len(links):,}")
+    print(f"  Dropped: {s['tndpDropped']:,}, leaving {components_before:,} connected groups")
+    for reason in reasons:
+        print(f"    {reason}: {s['tndpDroppedByReason'][reason]:,} ({s['tndpReinstatedByReason'][reason]:,} put back)")
+    print(f"  Put back to join the groups: {len(reinstated):,} (fastest first); links: {len(links):,}")
     print(f"  Connected components: {components:,} (sizes {', '.join(str(x) for x in s['tndpComponentSizes'])})")
     print(f"  Degree: min {degree.min()}, median {np.median(degree):g}, max {degree.max()}")
     print(f"  Link time (min): min {t['p0']}, p10 {t['p10']}, median {t['p50']}, p90 {t['p90']}, max {t['p100']}")
@@ -334,9 +351,11 @@ def existing_routes(official, tndp_stops, data_dir, zones, links, dropped):
 
     official is every official stop (in and out of the metro box); tndp_stops are the stops
     the TNDP zones were built from, with stop["zone"] set. Stops outside the box are
-    skipped. Consecutive stops in the same zone count as one visit. A pair of consecutive
-    zones with no direct link is replaced by the fastest chain of links between them.
-    Returns (routes, summary).
+    skipped. Consecutive stops in the same zone count as one visit. Every pair of
+    consecutive zones with no direct link is filled with the fastest chain of links between
+    them, so "path" is a walk on the links. Sets on each route "expanded" (some pair needed
+    filling) and "revisited_zones" (zones that appear more than once on its path).
+    Returns (routes, stats for routes_summary).
     """
     zone_of_stop = {stop["id"]: stop["zone"] for stop in tndp_stops}
     n = len(zones)
@@ -393,65 +412,116 @@ def existing_routes(official, tndp_stops, data_dir, zones, links, dropped):
                 steps.append(int(predecessor[row, steps[-1]]))
             chain[(source, target)] = steps[::-1]
 
-    dropped_pairs = set()
-    for link in dropped:
-        dropped_pairs |= {(link["a"], link["b"]), (link["b"], link["a"])}
-    segments = without_link = unreachable = were_dropped = 0
+    reason_of_pair = {}
+    for link in dropped + [link for link in links if link.get("reinstated")]:
+        reason_of_pair[(link["a"], link["b"])] = reason_of_pair[(link["b"], link["a"])] = link["reason"]
+    stats = {"segments": 0, "without_link": 0, "unreachable": 0, "missing_pairs": len(missing), "by_reason": {}}
     for route in routes:
         path = route["zones"][:1]
         route["segments_without_link"] = []
         route["unreachable_segments"] = []
         for pair in zip(route["zones"], route["zones"][1:]):
-            segments += 1
+            stats["segments"] += 1
             if pair in time_of_link:
                 path.append(pair[1])
                 continue
-            without_link += 1
-            were_dropped += pair in dropped_pairs
+            stats["without_link"] += 1
+            reason = reason_of_pair.get(pair, NOT_NEIGHBOURS)
+            stats["by_reason"][reason] = stats["by_reason"].get(reason, 0) + 1
             route["segments_without_link"].append(list(pair))
             if chain[pair] is None:
-                unreachable += 1
+                stats["unreachable"] += 1
                 route["unreachable_segments"].append(list(pair))
                 path.append(pair[1])  # kept so the path still visits every zone
             else:
                 path.extend(chain[pair][1:])
         route["path"] = path
+        route["expanded"] = bool(route["segments_without_link"])
+        route["revisited_zones"] = sorted(zone for zone in set(path) if path.count(zone) > 1)
         route["time_min"] = sum(time_of_link.get(pair, 0.0) for pair in zip(path, path[1:]))
+    return routes, stats
 
-    timed = [route for route in routes if route["time_min"] > 0 and not route["unreachable_segments"]]
-    hours = sum(route["time_min"] for route in timed) / 60
-    km = sum(route["geometry_m"] for route in timed) / 1000
+
+def calibrate_speed(routes, streets, links, dropped):
+    """Set the speed factor so the existing routes average the PMUS speed, and rescale every time.
+
+    The average is the routes' total length along their own route lines over their total
+    time on their paths of links. Routes with stops outside the metro box (whose line
+    leaves the box) or with no complete path are left out. Uniform scaling doesn't change
+    which paths are fastest, so the links and paths stay the same.
+    """
+    used = [r for r in routes if r["stops_outside_box"] == 0 and r["time_min"] > 0 and not r["unreachable_segments"]]
+    km = sum(r["geometry_m"] for r in used) / 1000
+    kmh = km / (sum(r["time_min"] for r in used) / 60)
+    free_flow_kmh = kmh / streets.speed_factor
+    factor = streets.target_kmh / free_flow_kmh
+    ratio = streets.speed_factor / factor
+    streets.set_speed_factor(factor)
+    for item in links + dropped + routes:
+        item["time_min"] *= ratio
+
+    summary = {
+        "calibrationRoutes": len(used),
+        "calibrationKm": round(km),
+        "routesFreeFlowKmh": round(free_flow_kmh, 1),
+        "speedFactor": round(factor, 4),
+        "networkBusKmh": round(streets.network_kmh, 1),
+    }
+    speeds = [kmh for _, kmh in streets.speed_by_type.values()]
+    print(f"\nBus speed - calibrated on the existing routes ({streets.profile}):")
+    print(f"  Routes used: {len(used):,} of {len(routes):,} (all stops in the metro box), {km:,.0f} km along their route lines")
+    print(f"  At free-flow speed they would average {free_flow_kmh:.1f} km/h; factor {streets.target_kmh:g} / {free_flow_kmh:.1f} = {factor:.4f}")
+    print(
+        f"  Bus speed: existing routes {streets.target_kmh:g} km/h (PMUS), whole network {streets.network_kmh:.1f} km/h "
+        f"(road types {min(speeds):.1f} to {max(speeds):.1f} km/h)"
+    )
+    return summary
+
+
+def routes_summary(routes, stats):
+    """Print and return how the existing routes map onto the links."""
+    expanded = [r for r in routes if r["expanded"]]
+    revisit_visits = [r for r in routes if len(set(r["zones"])) < len(r["zones"])]
+    revisit_path = [r for r in routes if r["revisited_zones"]]
+    by_expansion = [r for r in revisit_path if len(set(r["zones"])) == len(r["zones"])]
+    timed = [r for r in routes if r["time_min"] > 0 and not r["unreachable_segments"]]
+    km = sum(r["geometry_m"] for r in timed) / 1000
+    hours = sum(r["time_min"] for r in timed) / 60
+    s = stats
     summary = {
         "routeDirections": len(routes),
-        "routeSegments": segments,
-        "routeSegmentsWithoutLink": without_link,
-        "routeUniquePairsWithoutLink": len(missing),
-        "routeSegmentsDroppedLink": were_dropped,
-        "routeUnreachableSegments": unreachable,
-        "routesWithStopsOutsideBox": sum(route["stops_outside_box"] > 0 for route in routes),
-        "routeMedianZones": round(float(np.median([len(route["zones"]) for route in routes]))),
-        "routeMedianPathZones": round(float(np.median([len(route["path"]) for route in routes]))),
-        "routeImpliedSpeedKmh": round(km / hours, 1) if hours else None,
+        "routeSegments": s["segments"],
+        "routeSegmentsWithoutLink": s["without_link"],
+        "routeUniquePairsWithoutLink": s["missing_pairs"],
+        "routeSegmentsByReason": s["by_reason"],
+        "routeUnreachableSegments": s["unreachable"],
+        "routesWithStopsOutsideBox": sum(r["stops_outside_box"] > 0 for r in routes),
+        "routesExpanded": len(expanded),
+        "routesRevisitingInVisits": len(revisit_visits),
+        "routesRevisitingOnPath": len(revisit_path),
+        "routesRevisitingOnlyByExpansion": len(by_expansion),
+        "routeMedianZones": round(float(np.median([len(r["zones"]) for r in routes]))),
+        "routeMedianPathZones": round(float(np.median([len(r["path"]) for r in routes]))),
+        "routeAllKmh": round(km / hours, 1) if hours else None,
     }
-    s = summary
     print(f"\nExisting routes on the TNDP links - zones each route direction visits, in order:")
-    print(f"  Route directions: {len(routes):,} ({s['routesWithStopsOutsideBox']:,} with stops outside the metro box, skipped)")
+    print(f"  Route directions: {len(routes):,} ({summary['routesWithStopsOutsideBox']:,} with stops outside the metro box, skipped)")
     print(
-        f"  Consecutive zone pairs: {segments:,}; with no direct link: {without_link:,} ({without_link / segments:.1%}), "
-        f"{len(missing):,} distinct pairs"
+        f"  Consecutive zone pairs: {s['segments']:,}; with no direct link: {s['without_link']:,} "
+        f"({s['without_link'] / s['segments']:.1%}), {s['missing_pairs']:,} distinct pairs"
     )
+    for reason, count in sorted(s["by_reason"].items(), key=lambda item: -item[1]):
+        print(f"    {reason}: {count:,}")
+    print(f"  Routes expanded with the fastest chain of links: {len(expanded):,} of {len(routes):,}")
+    if s["unreachable"]:
+        print(f"  Pairs with no chain of links at all: {s['unreachable']:,}")
     print(
-        f"    {were_dropped:,} are Delaunay neighbours whose link was dropped for the detour, "
-        f"{without_link - were_dropped:,} aren't neighbours (other zones lie between them)"
+        f"  Routes visiting a zone more than once: {len(revisit_visits):,} in their own stop order; "
+        f"{len(revisit_path):,} on the expanded path ({len(by_expansion):,} only because of the expansion)"
     )
-    print(f"  Zones per route: median {s['routeMedianZones']} visited, {s['routeMedianPathZones']} on the path of links")
-    if unreachable:
-        print(f"  Pairs with no chain of links at all: {unreachable:,}")
-    print(
-        f"  Route length along the route lines / time on the links: {s['routeImpliedSpeedKmh']} km/h "
-        f"(the network average is set to the PMUS speed)"
-    )
-    return routes, summary
+    print(f"  Zones per route: median {summary['routeMedianZones']} visited, {summary['routeMedianPathZones']} on the path of links")
+    print(f"  All routes, length along the route lines / time on the links: {summary['routeAllKmh']} km/h")
+    return summary
 
 
 def save_zones(path, zones, settings):

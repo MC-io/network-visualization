@@ -2,7 +2,9 @@
 
 The network is downloaded once with OSMnx for the metro box (plus a margin) and cached as
 GraphML. Travel times are recomputed on every load, so changing BUS_SPEED_PROFILE needs no
-new download. See docs/street_network.md for the method and assumptions.
+new download. Times start at free-flow speed; set_speed_factor turns them into bus times
+(tndp.calibrate_speed picks the factor). See docs/street_network.md for the method and
+assumptions.
 """
 
 from pathlib import Path
@@ -16,7 +18,7 @@ from scipy.spatial import cKDTree
 from geo import EARTH_RADIUS_M, ground_m, to_xyz
 
 # Commercial speed of public transport in Arequipa from the PMUS (Plan de Movilidad
-# Urbana Sostenible), km/h. The street network's average bus speed is scaled to this
+# Urbana Sostenible), km/h. Bus times are scaled so the existing routes average this
 BUS_SPEEDS_KMH = {"peak": 7.3, "offpeak": 23.2}
 
 # Extra margin around the metro box, in degrees (about 1 km), so shortest paths between
@@ -112,18 +114,16 @@ class StreetGraph:
             shapes.append(np.array(d["geometry"].coords)[:, ::-1] if "geometry" in d else None)
         u, v, length, seconds, highway = np.array(u), np.array(v), np.array(length), np.array(seconds), np.array(highway)
 
-        # Scale every speed by the same factor so the length-weighted average speed over the
-        # whole network (total length / total time) equals the PMUS commercial speed
+        # Free-flow speeds; bus speeds are these times speed_factor (see set_speed_factor)
+        self.speed_factor = 1.0
         self.free_flow_kmh = float(length.sum() / seconds.sum() * 3.6)
-        self.speed_factor = self.target_kmh / self.free_flow_kmh
-        seconds = seconds / self.speed_factor
         speeds_kmh = length / seconds * 3.6
-        self.speed_by_type = {
+        self._free_flow_by_type = {
             hwy: (float(length[highway == hwy].sum() / 1000), float(length[highway == hwy].sum() / seconds[highway == hwy].sum() * 3.6))
             for hwy in sorted(set(highway))
         }
-        self.min_speed_kmh = float(speeds_kmh.min())
-        self.max_speed_kmh = float(speeds_kmh.max())
+        self._free_flow_min_kmh = float(speeds_kmh.min())
+        self._free_flow_max_kmh = float(speeds_kmh.max())
         self.street_km = float(length.sum() / 1000)
         self.edge_count = len(length)
 
@@ -173,6 +173,23 @@ class StreetGraph:
 
     def __len__(self):
         return len(self.osmid)
+
+    def set_speed_factor(self, factor):
+        """Make every street's bus speed its free-flow speed times factor (times divide by it)."""
+        ratio = self.speed_factor / factor
+        self.time = self.time * ratio
+        self.edge_time = self.edge_time * ratio
+        self.speed_factor = factor
+
+    @property
+    def network_kmh(self):
+        """Length-weighted average bus speed over the whole network (total length / total time)."""
+        return self.free_flow_kmh * self.speed_factor
+
+    @property
+    def speed_by_type(self):
+        """{road type: (km, bus km/h)} at the current speed factor."""
+        return {hwy: (km, kmh * self.speed_factor) for hwy, (km, kmh) in self._free_flow_by_type.items()}
 
     def locate(self, lat_lng):
         """The nearest point on a street to each (lat, lng) point.
@@ -279,6 +296,7 @@ class StreetGraph:
             "busSpeedKmh": self.target_kmh,
             "freeFlowKmh": round(self.free_flow_kmh, 1),
             "speedFactor": round(self.speed_factor, 3),
+            "networkBusKmh": round(self.network_kmh, 1),
         }
 
     def print_summary(self):
@@ -286,7 +304,6 @@ class StreetGraph:
         print(f"  Nodes: {len(self):,}; street segments: {self.edge_count:,}; {self.street_km:,.0f} km")
         print(f"  One-way streets: {self.oneway_share:.1%} of street length (treated as two-way)")
         print(
-            f"  Bus speed: free-flow average {self.free_flow_kmh:.1f} km/h scaled by {self.speed_factor:.3f} "
-            f"to the PMUS {self.profile} speed of {self.target_kmh:g} km/h "
-            f"(per street: {self.min_speed_kmh:.1f} to {self.max_speed_kmh:.1f} km/h)"
+            f"  Free-flow speed: network average {self.free_flow_kmh:.1f} km/h "
+            f"(per street: {self._free_flow_min_kmh:.0f} to {self._free_flow_max_kmh:.0f} km/h)"
         )

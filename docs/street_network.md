@@ -14,7 +14,7 @@ that graph. This step builds it alongside the existing outputs, which don't chan
 
 All figures below come from the run with the settings in `.env` (`THRESHOLD=400`,
 `COVERAGE=400`, `METRO_BOX=-16.281 -71.687 -16.50 -71.45`, `BUS_SPEED_PROFILE=peak`,
-`CANDIDATE_RULE=true`, `MIN_POP=200`, `DETOUR_MAX=2`) and the OpenStreetMap download of
+`CANDIDATE_RULE=true`, `MIN_POP=200`, `DETOUR_MAX=2`, `MAX_LINK_M=3000`) and the OpenStreetMap download of
 2026-12-01.
 
 ## Running it
@@ -30,10 +30,11 @@ the cache (the full build takes about 30 s). Changing `METRO_BOX` downloads it a
 | Setting | Default | Meaning |
 |---|---|---|
 | `STREETS` | (off) | Cached OSM street network (GraphML). Empty turns the whole step off |
-| `BUS_SPEED_PROFILE` | `peak` | `peak` (7.3 km/h) or `offpeak` (23.2 km/h): the PMUS commercial speed the network is scaled to |
+| `BUS_SPEED_PROFILE` | `peak` | `peak` (7.3 km/h) or `offpeak` (23.2 km/h): the PMUS commercial speed the existing routes are calibrated to |
 | `CANDIDATE_RULE` | `true` | `true`: the TNDP adds rule-based candidate nodes. `false`: it adds the hand-placed stops instead (unless `IGNORE_NEW_STOPS`) |
 | `MIN_POP` | `200` | A group of uncovered blocks becomes a candidate only with more than this many people |
 | `DETOUR_MAX` | `2` | Drop a link if its shortest street distance is more than this times the straight line |
+| `MAX_LINK_M` | `3000` | Drop a link longer than this in a straight line, in meters (`0`: no limit) |
 | `ZONES_TNDP`, `GRAPH_TNDP`, `ROUTES_EXISTING` | (off) | Output paths |
 
 `THRESHOLD`, `NO_MERGE`, `COVERAGE` and `METRO_BOX` mean the same as for the existing outputs.
@@ -57,31 +58,37 @@ the cache (the full build takes about 30 s). Changing `METRO_BOX` downloads it a
 - Road types with no tagged street at all (`busway`, `ladder`, together 0.4 km) get the mean of all tagged streets.
 - `add_edge_travel_times` then gives each street length / speed. The free-flow average over the network is 35.6 km/h.
 
-**Scaling to the PMUS bus speed.** The PMUS gives the commercial speed of public transport in Arequipa: 7.3 km/h at peak and 23.2 km/h off-peak. Every street's travel time is divided by the same factor *k*:
+**Calibrating to the PMUS bus speed.** The PMUS gives the commercial speed of public transport in Arequipa: 7.3 km/h at peak and 23.2 km/h off-peak. Every street's free-flow travel time is divided by the same factor *k*, chosen so that **the existing routes** average the PMUS speed (`tndp.calibrate_speed`):
 
 ```
-k = v_PMUS / (sum of street lengths / sum of free-flow times)
+k = v_PMUS / (sum of route lengths / sum of route free-flow times)
 ```
 
-After scaling, a bus driving every street once would average exactly the PMUS speed (a length-weighted harmonic mean). The factor is 0.205 at peak and 0.651 off-peak. Relative speeds between road types are kept from the speed limits:
+- **Route length** is `geometry_m`: the length along the route's own line, from its first to its last stop.
+- **Route time** is `time_min`: the time along its `path` on the candidate links (see [section 5](#5-existing-routes-as-a-solution-on-this-graph)).
+- **Which routes.** The 235 routes with every stop inside the metro box, 3,801 km in total. The other 6 leave the box, so their line length includes parts their path skips.
+- **Why the order of steps doesn't matter.** Links and paths are found at free-flow speed and every time is rescaled afterwards. Scaling all times by one factor doesn't change which path is fastest, so links and paths are the same as with the final speeds.
+- **The result.** At free-flow speed the routes would average 38.3 km/h, so *k* = 7.3 / 38.3 = **0.1908** at peak (0.6064 off-peak). After scaling, the 235 routes average exactly 7.3 km/h (23.2 off-peak). Including the 6 routes that leave the box, the average is 7.4 km/h.
+
+This replaces an earlier calibration on the whole street network, which gave *k* = 0.205. That made the existing routes about 7% faster than the PMUS (7.8 km/h at peak), because buses run on faster roads than the average street. With the routes calibrated, the network as a whole averages **6.8 km/h** at peak (21.6 off-peak). Relative speeds between road types still come from the speed limits:
 
 | Road type | km | Bus km/h, peak | Bus km/h, off-peak |
 |---|---:|---:|---:|
-| residential | 4,000 | 7.0 | 22.3 |
-| tertiary | 561 | 8.3 | 26.4 |
-| secondary | 238 | 9.4 | 30.0 |
-| unclassified | 233 | 8.1 | 25.8 |
-| primary | 159 | 9.5 | 30.3 |
-| living_street | 81 | 4.8 | 15.3 |
-| trunk | 50 | 10.9 | 34.8 |
-| motorway | 9 | 12.9 | 41.0 |
+| residential | 4,000 | 6.5 | 20.8 |
+| tertiary | 561 | 7.7 | 24.6 |
+| secondary | 238 | 8.8 | 27.9 |
+| unclassified | 233 | 7.6 | 24.0 |
+| primary | 159 | 8.9 | 28.2 |
+| living_street | 81 | 4.5 | 14.2 |
+| trunk | 50 | 10.2 | 32.4 |
+| motorway | 9 | 12.0 | 38.2 |
 
-The full table is saved in `graph_tndp.json` as `speed_by_road_type`.
+The full table is saved in `graph_tndp.json` as `speed_by_road_type`, with the factor as `speed_factor` and the network average as `network_bus_kmh`.
 
 Assumptions behind this:
-- **The average is over the whole street network, not over the streets buses use.** Bus routes run mostly on faster roads. As a check, the existing routes' own length (along their route lines) divided by their modelled time on the links gives **7.8 km/h at peak** and **24.7 km/h off-peak**, about 6% above the PMUS figures. To match the PMUS on the routes themselves, *k* could be calibrated on them instead.
+- **Route time is modelled time.** It follows the fastest street paths between zone points, not the bus's real line, and starts and ends at zone points rather than at the first and last stops. So the calibration matches the routes' *modelled* times to their real length at the PMUS speed.
 - **Uniform scaling** assumes congestion slows every road type by the same proportion. In reality, arterials lose more at peak.
-- **No dwell time** at stops and no time penalty at intersections. The PMUS commercial speed already includes stops on average, and spreading it over street length absorbs them.
+- **No dwell time** at stops and no time penalty at intersections. The PMUS commercial speed already includes stops on average, and the calibration spreads them over the route length.
 
 **Undirected.** The TNDP graph ignores street direction (`ox.convert.to_undirected`). Between two nodes joined by several streets, the shortest and the fastest are kept separately. One-way edges are 5.4% of the directed street length, and they are concentrated in two places:
 - **The historic centre**: 58% of directed street length within 1 km of the Plaza de Armas is one-way, and 35% within 2 km. Here a bus route often can't come back along the same street, so real times in one direction can be longer than modelled, and a route pair would need two parallel streets.
@@ -113,15 +120,19 @@ Shortest paths use scipy's Dijkstra on this enlarged graph. They were checked ag
 3. **Keep the large groups.** Groups with more than `MIN_POP` (200) people become candidates: **92 candidates, holding 33,380 people**. The other 519 groups (30,642 people) are scattered small settlements left out.
 4. **Place each candidate.** It goes at the group's **population-weighted medoid**: the block with the smallest population-weighted total distance to the group's other blocks, so it is a real block. Then it moves to the nearest point on a street (median 24 m, at most 519 m, in an area with no drivable street mapped).
 
-**Coverage compared** (straight line, 400 m; population of the 21,931 blocks in the box, 1,022,292 people):
+**Coverage compared.** Population farther than 400 m from every stop, out of the 21,931 blocks in the box (1,022,292 people). Walking is measured as in [section 3](#3-every-block-belongs-to-a-zone), and both columns use every official stop, including those outside the box:
 
-| Stops | Uncovered population | Uncovered blocks |
-|---|---:|---:|
-| Official only | 64,022 (6.3%) | 4,251 |
-| Official + 92 rule-based candidates | 22,200 (2.2%) | 2,540 |
-| Official + 303 hand-placed stops | 20,274 (2.0%) | 1,240 |
+| Stops | Straight line: uncovered people | Blocks | Walking: uncovered people | Blocks |
+|---|---:|---:|---:|---:|
+| Official only | 64,022 (6.3%) | 4,251 | **163,960 (16.0%)** | 7,070 |
+| Official + 92 rule-based candidates | 22,200 (2.2%) | 2,540 | 121,479 (11.9%) | 5,600 |
+| Official + 303 hand-placed stops | 20,274 (2.0%) | 1,240 | 128,568 (12.6%) | 4,808 |
 
-The rule gets close to the hand-placed result in population with less than a third as many points. Some differences:
+- **Walking is much stricter.** With official stops only, 16.0% of the population is more than 400 m away on foot, against 6.3% in a straight line. About 100,000 people live within 400 m of a stop as the crow flies but not by street.
+- **Rule against hand-placed.** The rule gets close to the hand-placed result in a straight line with less than a third as many points. On foot it does slightly better than the hand-placed stops: 121,479 people uncovered against 128,568.
+- The candidates are still chosen by straight-line coverage. Choosing them by walking coverage would target the extra ~100,000 people.
+
+Some differences between the two approaches:
 - The hand-placed stops also cover many low-population blocks that the 200-person rule leaves out, so they uncover far fewer blocks.
 - A candidate covers 400 m around one point, while its group can be up to 400 m wide. Blocks at the far side of a large group can stay uncovered.
 - `MIN_POP` controls how many candidates there are and how far the rule goes into sparse settlements.
@@ -163,47 +174,55 @@ Assumptions:
 1. **Neighbours.** The Delaunay triangulation of the zone points (projected to flat meters) gives 2,797 neighbouring pairs.
 2. **Weight.** The **fastest bus time** along the streets between the two zone points, in minutes (`time_min`).
 3. **Distances.** `street_m` is the **shortest street distance**, and `straight_m` is the straight line between the zone points.
-4. **Detour rule.** A link is dropped if `street_m > DETOUR_MAX x straight_m` (2x): the zones are close but separated by a river, ravine or other barrier. 470 links (17%) are dropped, and no pair lacks a street path.
-5. **Reconnection.** Dropping links left **5 connected groups**: one main group plus four small groups of 1 to 3 zones, whose only street connections are more than twice the straight line. A TNDP can't serve a zone with no links. So dropped links are put back in order of increasing detour ratio, only when they join two groups that are still separate (Kruskal-style). This put back **4 links**, marked `"reinstated": true`. Remove them to get the strict rule.
+4. **Length rule.** A link is dropped if `straight_m > MAX_LINK_M` (3 km). These are mostly convex-hull links: Delaunay also joins zones along the outer edge of the city, across empty land. Before this rule there were 41 such links, up to 15 km and 145 min. **60 pairs** are dropped for length, 19 of which also failed the detour rule.
+5. **Detour rule.** A link is dropped if `street_m > DETOUR_MAX x straight_m` (2x): the zones are close but separated by a river, ravine or other barrier. **451 pairs** are dropped for detour. No pair lacks a street path.
+6. **Reconnection.** Dropping 511 links left **6 connected groups**: one main group plus five small groups of 1 to 3 zones, whose only street connections are more than twice the straight line. A TNDP can't serve a zone with no links. So dropped links are put back, **fastest first**, only when they join two groups that are still separate (Kruskal-style). This put back **5 links**, all of them detour links (none of the long links were needed). They are marked `"reinstated": true` and keep their `reason`. Remove them to get the strict rules.
 
 Results:
 
 | | |
 |---|---|
-| Links | 2,331 (2,327 within the detour limit + 4 reinstated) |
+| Links | 2,291 (2,286 within both limits + 5 reinstated) |
 | Connected components | 1 (all 937 zones) |
-| Degree | min 1, median 5, max 11 |
-| Degree histogram (degree: zones) | 1: 14, 2: 37, 3: 113, 4: 178, 5: 251, 6: 210, 7: 86, 8: 32, 9: 12, 10: 2, 11: 2 |
-| Link time, peak (min) | min 0.9, p10 2.4, p25 3.2, median 4.9, p75 7.6, p90 12.2, p99 45.9, max 145.3 (mean 7.1) |
-| Link time bands (min) | <2: 106, 2–5: 1,080, 5–10: 798, 10–20: 266, 20–60: 62, >60: 19 |
-| Straight-line length | median 505 m, p90 1,072 m, max 15,173 m |
+| Degree | min 1, median 5, max 10 |
+| Degree histogram (degree: zones) | 1: 15, 2: 46, 3: 118, 4: 173, 5: 256, 6: 204, 7: 86, 8: 29, 9: 9, 10: 1 |
+| Link time, peak (min) | min 1.0, p10 2.5, p25 3.5, median 5.2, p75 7.8, p90 12.1, p99 27.5, max 39.9 (mean 6.5) |
+| Link time bands (min) | <2: 78, 2–5: 1,008, 5–10: 843, 10–20: 312, 20–60: 50, >60: 0 |
+| Straight-line length | median 499 m, p90 1,007 m, max 2,908 m |
 | Street / straight line | median 1.29, p90 1.73 |
 
-Off-peak, every time scales by exactly 7.3 / 23.2: median 1.6 min, p90 3.8 min, max 45.7 min.
+Off-peak, every time scales by exactly 7.3 / 23.2: median 1.6 min, p90 3.8 min, max 12.6 min.
 
-**Long hull links.** Delaunay also joins zones along the outer edge of the city, across empty land. 41 links are longer than 3 km in a straight line (20 longer than 5 km). The longest, 15 km in a straight line and 145 min, joins a zone on the northern edge to one on the eastern edge. These pass the detour rule because a road does join them, but they are long. The optimizer may want to cap link length, or to treat them as express links.
+Link times are about 7% longer than in the first version, because the speed is now calibrated on the routes (factor 0.1908 instead of 0.205).
 
 ## 5. Existing routes as a solution on this graph
 
 `tndp.existing_routes` maps each of the 241 route directions to the TNDP zones:
 - **`zones`** is the zones the route's stops fall in, in stop order, with consecutive stops in the same zone counted once.
 - Stops outside the box are skipped. 6 routes have some, and `stops_outside_box` counts them.
-- **`path`** replaces every pair of consecutive zones with no direct link by the fastest chain of links between them, which makes the route a walk on the candidate graph. The pairs are also listed in `segments_without_link`.
+- **`path`** fills every pair of consecutive zones with no direct link with the shortest (fastest) chain of links between them, so every route is a valid walk on the candidate graph. The pairs are also listed in `segments_without_link`, and `expanded` is true if there was any.
+- **`revisited_zones`** lists the zones that appear more than once on `path`.
 - **`time_min`** is the route's time along `path`.
 - **`geometry_m`** is the route's length along its own route line, from its first to its last stop in the box.
 
 Results:
-- Consecutive zone pairs: 8,166. **1,356 (16.6%) have no direct link**, made of 412 distinct pairs:
-  - 157 are Delaunay neighbours whose link was dropped for the detour. The bus does make that detour, and the path follows it through the zones in between.
+- Consecutive zone pairs: 8,166. **1,337 (16.4%) have no direct link**, made of 408 distinct pairs:
   - 1,199 aren't Delaunay neighbours, because another zone lies between them. Typically the route passes near that zone without having a stop in it.
+  - 138 are Delaunay neighbours whose link was dropped for the detour. The bus does make that detour, and the path follows it through the zones in between.
+  - None are pairs dropped only for length: consecutive zones of a route are never 3 km apart.
+- **Expansion.** **239 of the 241 routes needed it** (all but `A000` and `7B`). The expansion adds 1,488 zones in total, so routes have a median of 35 zones visited and 40 on the path.
 - No pair is unreachable (`unreachable_segments` is empty everywhere).
-- Zones per route: median 35 visited, 40 on the path.
-- Implied speed: route length / modelled time = 7.8 km/h at peak (see the speed assumptions above).
+- **Revisits.**
+  - In their own stop order, 86 routes visit some zone twice. 65 have an A→B→A bounce, typically a route zig-zagging along a zone border, and 34 come back to a zone later on (some routes do both). 1 route ends in the zone it starts in.
+  - On the expanded path, **143 routes** revisit a zone, 57 of them only because of the expansion. 136 routes have an A→B→A bounce on the path.
+  - Most of these come from filling a gap through a zone the route also visits itself. For example, stop order A, C, B with no A–C link gives A→B→C→B. Only 4 routes revisit a zone that is purely inserted by the expansion.
+  - For the optimizer, these are real walks on the graph but not simple paths. If routes must be simple paths, the bounces would need trimming.
+- Speed: the 235 routes inside the box average exactly the PMUS speed by construction, and all 241 average 7.4 km/h (see the calibration above).
 
 ## Output formats
 
 **`zones_tndp.json`**
-- Top level: the run's settings (`max_diameter_m, coverage_m, metro_box, candidate_rule, min_pop, speed_profile, bus_speed_kmh, speed_factor, detour_max, osm_downloaded`).
+- Top level: the run's settings (`max_diameter_m, coverage_m, metro_box, candidate_rule, min_pop, speed_profile, bus_speed_kmh, speed_calibration, speed_factor, network_bus_kmh, detour_max, max_link_m, osm_downloaded`).
 - `zones`: one entry per zone:
   - `id`, `kind` (`official` | `hand_placed` | `candidate`), `lat`, `lng`, `diameter_m`;
   - `street`: `{"node": OSM id of the nearer end, "edge": [OSM u, OSM v], "fraction": 0..1 from u}` and `snap_m`;
@@ -214,12 +233,12 @@ Results:
 **`graph_tndp.json`**
 - Settings, `directed: false`, `speed_by_road_type`.
 - `nodes`: `[{id, kind, lat, lng, street, population, mean_walk_m}]`.
-- `edges`: `[{a, b, time_min, street_m, straight_m, reinstated?}]`, with `a < b`.
-- `dropped_edges`: the same fields, plus `reason`.
+- `edges`: `[{a, b, time_min, street_m, straight_m}]`, with `a < b`. Reinstated links also have `reinstated: true` and the `reason` they were dropped for.
+- `dropped_edges`: the same fields, plus `reason` (`straight line over 3 km` or `street distance over 2x straight line`).
 
 **`routes_existing.json`**
 - Settings.
-- `routes`: `[{id, short_name, long_name, agency, zones, path, time_min, geometry_m, stops_outside_box, segments_without_link, unreachable_segments}]`.
+- `routes`: `[{id, short_name, long_name, agency, zones, path, expanded, revisited_zones, time_min, geometry_m, stops_outside_box, segments_without_link, unreachable_segments}]`.
 - Route names contain `→`, so don't print them to the Windows console.
 
 ## Map
@@ -227,10 +246,10 @@ Results:
 `stops.html` (served by `serve_map.py`) has four new layers. All but the candidates start switched off.
 - **TNDP candidate nodes** (gold): the tooltip shows the zone's population and mean walk, and the population of its block group.
 - **TNDP zones** (dark green rings): population and mean walking distance.
-- **TNDP links** (dark green lines; dashed = reinstated): the tooltip shows bus minutes, street and straight-line meters. The lines are drawn straight, but their times follow the streets.
+- **TNDP links** (dark green lines; dashed = reinstated): the tooltip shows bus minutes, street and straight-line meters, and why a reinstated link was dropped. The lines are drawn straight, but their times follow the streets.
 - **TNDP dropped links** (red dashed), with the reason.
 
-Block tooltips also show the block's TNDP zone and its walk to that zone's nearest stop, and the panel gets a "TNDP on the street network" section.
+Block tooltips also show the block's TNDP zone and its walk to that zone's nearest stop. The panel gets a "TNDP on the street network" section, with straight-line and walking coverage, the speeds, links and route expansion.
 
 ## Not done yet
 

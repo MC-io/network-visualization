@@ -92,10 +92,11 @@
   // drawn right above the route graph. Clicks bubble to the map
   const tndp = CONFIG.tndp;
   const tndpZoneById = new Map(tndp ? tndp.zones.map((zone) => [zone[2], zone]) : []);
-  function tndpLink([a, b, minutes, streetM, straightM, extra], style, layer) {
+  // reason is why the link was dropped (also kept on links put back), or null
+  function tndpLink([a, b, minutes, streetM, straightM, reason], style, layer, putBack) {
     const [za, zb] = [tndpZoneById.get(a), tndpZoneById.get(b)];
     const street = streetM === null ? "no street path" : `${formatNumber(streetM)} m by street`;
-    const note = extra === true ? "<br>Put back to join its group to the rest (its detour is over the limit)" : typeof extra === "string" ? `<br>Dropped: ${extra}` : "";
+    const note = !reason ? "" : putBack ? `<br>Put back to join its group to the rest (dropped for: ${reason})` : `<br>Dropped: ${reason}`;
     L.polyline(
       [
         [za[0], za[1]],
@@ -108,10 +109,10 @@
   }
   if (tndp) {
     for (const link of tndp.links) {
-      tndpLink(link, { color: COLORS.tndp, weight: 2, opacity: 0.8, dashArray: link[5] ? "6 4" : null }, layers.tndpLinks);
+      tndpLink(link, { color: COLORS.tndp, weight: 2, opacity: 0.8, dashArray: link[5] ? "6 4" : null }, layers.tndpLinks, true);
     }
     for (const link of tndp.dropped) {
-      tndpLink(link, { color: COLORS.dropped, weight: 2, opacity: 0.8, dashArray: "4 4" }, layers.tndpDropped);
+      tndpLink(link, { color: COLORS.dropped, weight: 2, opacity: 0.8, dashArray: "4 4" }, layers.tndpDropped, false);
     }
   }
 
@@ -249,11 +250,12 @@
       const total = s.totalPopulation;
       const t = s.tndpLinkTimeMin;
       lines.push(
-        `<b>TNDP on the street network</b> (${s.speedProfile} bus speed ${s.busSpeedKmh} km/h)`,
-        `Uncovered population: ${formatNumber(s.uncoveredOfficial)} official only; ${formatNumber(s.uncoveredRule)} + ${formatNumber(s.stopsRule)} candidates; ${formatNumber(s.uncoveredHandPlaced)} + ${formatNumber(s.stopsHandPlaced)} hand-placed`,
+        `<b>TNDP on the street network</b> (existing routes at the ${s.speedProfile} PMUS speed ${s.busSpeedKmh} km/h; network ${s.networkBusKmh} km/h)`,
+        `Uncovered population, straight line: ${formatNumber(s.uncoveredOfficial)} official only; ${formatNumber(s.uncoveredRule)} + ${formatNumber(s.stopsRule)} candidates; ${formatNumber(s.uncoveredHandPlaced)} + ${formatNumber(s.stopsHandPlaced)} hand-placed`,
+        `Uncovered population, walking: ${formatNumber(s.uncoveredWalkOfficial)} official only; ${formatNumber(s.uncoveredWalkRule)} + candidates; ${formatNumber(s.uncoveredWalkHandPlaced)} + hand-placed`,
         `Zones: ${formatNumber(s.tndpZones)} (${formatNumber(s.tndpCandidateZones)} candidates); within ${CONFIG.coverageM} m walk: ${formatPercent(s.tndpPopulationWithinWalk, s.tndpPopulation)} of people; mean walk ${s.tndpWalkMeanM} m`,
-        `Links: ${formatNumber(s.tndpLinks)} (${formatNumber(s.tndpDropped)} dropped for detour, ${s.tndpReinstated} put back); ${s.tndpComponents} component(s); bus time median ${t.p50} min, max ${t.p100} min`,
-        `Existing routes: ${formatNumber(s.routeSegmentsWithoutLink)} of ${formatNumber(s.routeSegments)} zone pairs with no direct link`
+        `Links: ${formatNumber(s.tndpLinks)} (${formatNumber(s.tndpDropped)} dropped for detour or length, ${s.tndpReinstated} put back); ${s.tndpComponents} component(s); bus time median ${t.p50} min, max ${t.p100} min`,
+        `Existing routes: ${formatNumber(s.routeSegmentsWithoutLink)} of ${formatNumber(s.routeSegments)} zone pairs with no direct link; ${s.routesExpanded} of ${s.routeDirections} routes expanded; ${s.routesRevisitingOnPath} revisit a zone`
       );
     }
     const box = s.metroBox ? `NW ${s.metroBox[0].join(", ")} / SE ${s.metroBox[1].join(", ")}` : "none";

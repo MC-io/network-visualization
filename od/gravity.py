@@ -2,8 +2,9 @@
 
 T_ij = a_i b_j P_i A_j exp(-beta c_ij), with a_i, b_j such that every row sums to P_i and
 every column to A_j (Wilson, 1970; Ortuzar & Willumsen, 2011, ch. 5). beta can be given,
-set by the placeholder rule ln 2 / median cost, or calibrated so the mean trip cost matches
-a target (Hyman, 1969; here by bisection, since the mean cost falls as beta grows).
+set by the placeholder rule ln 2 / median cost, or calibrated so a trip statistic (mean
+time, mean distance) matches a target (Hyman, 1969; here by bisection, since such a
+statistic is monotonic in beta).
 """
 
 import math
@@ -43,29 +44,28 @@ def _relative_error(got, want):
     return float(np.max(np.abs(got[mask] - want[mask]) / want[mask])) if mask.any() else 0.0
 
 
-def gravity(productions, attractions, cost, beta, tolerance=1e-9):
-    return furness(productions, attractions, np.exp(-beta * cost), tolerance)
+def mean_of(matrix, values):
+    """Trip-weighted mean of values (a cost or distance matrix)."""
+    return float((matrix * values).sum() / matrix.sum())
 
 
-def mean_cost(matrix, cost):
-    return float((matrix * cost).sum() / matrix.sum())
+def calibrate(statistic, target, low=1e-4, high=0.5, steps=60):
+    """The beta in [low, high] at which statistic(beta) equals target, by bisection on log beta.
 
-
-def calibrate_beta(productions, attractions, cost, target_mean, low=1e-4, high=0.5, steps=60):
-    """The beta whose balanced matrix has mean trip cost target_mean (bisection on log beta)."""
-    def mean_at(beta):
-        return mean_cost(gravity(productions, attractions, cost, beta)[0], cost)
-
-    if not mean_at(high) <= target_mean <= mean_at(low):
+    statistic must be monotonic in beta (a mean trip time or distance falls as beta grows;
+    a share of short trips rises).
+    """
+    s_low, s_high = statistic(low), statistic(high)
+    if not min(s_low, s_high) <= target <= max(s_low, s_high):
         raise ValueError(
-            f"target mean cost {target_mean} min is outside what beta in [{low}, {high}] can give "
-            f"({mean_at(high):.1f} to {mean_at(low):.1f} min)"
+            f"target {target:g} is outside what beta in [{low}, {high}] gives ({s_low:.4g} to {s_high:.4g})"
         )
+    rising = s_high > s_low
     lo, hi = math.log(low), math.log(high)
     for _ in range(steps):
         mid = (lo + hi) / 2
-        if mean_at(math.exp(mid)) > target_mean:
-            lo = mid  # trips still too long: deter more
+        if (statistic(math.exp(mid)) < target) == rising:
+            lo = mid
         else:
             hi = mid
     return math.exp((lo + hi) / 2)
@@ -78,10 +78,10 @@ def weighted_median(values, weights):
     return float(values[np.searchsorted(cumulative, cumulative[-1] / 2)])
 
 
-def cost_histogram(matrix, cost, bin_min):
-    """Share of trips per cost band [0, bin_min), [bin_min, 2 bin_min), ..."""
-    top = math.ceil(cost.max() / bin_min) * bin_min
-    edges = np.arange(0, top + bin_min, bin_min)
-    shares, _ = np.histogram(cost, bins=edges, weights=matrix)
+def histogram(matrix, values, width):
+    """Share of trips per band of values: [0, width), [width, 2 width), ..."""
+    top = max(math.ceil(values.max() / width), 1) * width
+    edges = np.arange(0, top + width, width)
+    shares, _ = np.histogram(values, bins=edges, weights=matrix)
     shares = shares / matrix.sum()
-    return [{"from_min": float(edges[k]), "to_min": float(edges[k + 1]), "share": round(float(s), 4)} for k, s in enumerate(shares)]
+    return [{"from": float(edges[k]), "to": float(edges[k + 1]), "share": round(float(s), 4)} for k, s in enumerate(shares)]

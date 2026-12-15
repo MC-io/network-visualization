@@ -1,7 +1,13 @@
-# Calibration targets for the O-D matrix
+# District tables for the O-D matrix
 
 Figures transcribed from public sources; see `docs/od_matrix_plan.md` for how each is used.
 All accessed 2026-12-14.
+
+- `inei_2017_commuting_district.csv` is an **input**: workers and students by home district
+  (productions) and by district of work or study (attractions), and the share staying in
+  their district (validation).
+- `pmus_2017_pt_am_peak_district.csv` is used **for validation only**: its "generated"
+  figures are AM-peak origins, not residence-based productions (plan, section 2.3).
 
 | File | Source | Year | Unit |
 |---|---|---|---|

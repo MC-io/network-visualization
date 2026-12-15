@@ -1,4 +1,5 @@
-"""OpenStreetMap points of interest as trip-attraction proxies for the coarse zones.
+"""Trip-attraction proxies for the coarse zones: OpenStreetMap points of interest and,
+when available, school enrolment from the MINEDU ESCALE padron.
 
 The POIs are downloaded once with OSMnx for the metro box and cached as JSON (only the
 tags the categories need). Categories are decided when the cache is read, so changing
@@ -94,38 +95,83 @@ def classify(tags):
     return None, None
 
 
-def aggregate(pois, blocks, block_coarse, n_zones, max_block_m):
-    """Per category, the amount in each (coarse zone, district) pair.
-
-    blocks are those of fine_to_coarse.json (with "lat", "lng", "district"), block_coarse
-    their coarse zones. Returns ({category: {(zone, district): amount}}, report).
-    """
-    xyz = to_xyz([(b["lat"], b["lng"]) for b in blocks])
-    tree = cKDTree(xyz)
-    features = pois["features"]
-    distances, nearest = tree.query(to_xyz([(f[2], f[3]) for f in features]))
-    distances = ground_m(distances)
-
-    amounts = {name: {} for name in CATEGORIES}
-    report = {name: {"features": 0, "far_from_blocks": 0, "amount": 0.0} for name in CATEGORIES}
-    unclassified = 0
-    for feature, distance, index in zip(features, distances, nearest):
-        name, measure = classify(feature[5])
+def poi_points(pois):
+    """The cached OSM features as (lat, lng, category, amount) points, plus the unclassified count."""
+    points, unclassified = [], 0
+    for _, _, lat, lng, area, tags in pois["features"]:
+        name, measure = classify(tags)
         if name is None:
             unclassified += 1
+        elif measure == "count":
+            points.append((lat, lng, name, 1.0))
+        elif area > 0:  # a land-use point has no area
+            points.append((lat, lng, name, area / 10_000))
+    return points, unclassified
+
+
+# ESCALE padron (MINEDU): NIV_MOD codes per census study age group. Universities are not in
+# the padron (they come from SUNEDU); OSM higher_education stands in for them
+ENROLMENT_GROUPS = {
+    "enrol_3_12": ("A1", "A2", "A3", "A5", "B0", "E0", "E1", "E2"),  # inicial, primaria, especial
+    "enrol_13_18": ("F0",),  # secundaria
+    "enrol_19plus": ("K0", "P0", "T0", "S0", "M0", "L0", "D1", "D2"),  # superior no universitaria, CETPRO, CEBA
+}
+ENROLMENT_CATEGORIES = list(ENROLMENT_GROUPS)
+
+
+def school_points(path):
+    """ESCALE padron rows as (lat, lng, enrolment group, students) points.
+
+    Reads the padron as CSV or as the DBF MINEDU distributes (through geopandas). Uses the
+    fields NIV_MOD, TALUM, NLAT_IE, NLONG_IE and, when present, ESTADO ("1" = active).
+    Rows without coordinates or students, or of another level, are skipped and counted.
+    """
+    if str(path).lower().endswith(".dbf"):
+        import geopandas
+
+        rows = geopandas.read_file(path, ignore_geometry=True).to_dict("records")
+    else:
+        import csv
+
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    group_of = {code: group for group, codes in ENROLMENT_GROUPS.items() for code in codes}
+    points, skipped = [], 0
+    for row in rows:
+        group = group_of.get(str(row.get("NIV_MOD", "")).strip())
+        try:
+            lat, lng, students = float(row["NLAT_IE"]), float(row["NLONG_IE"]), float(row["TALUM"])
+        except (KeyError, TypeError, ValueError):
+            group = None
+        if group is None or str(row.get("ESTADO", "1")).strip() != "1" or students <= 0 or not lat or not lng:
+            skipped += 1
             continue
-        if measure == "hectares" and feature[4] <= 0:
-            continue  # a land-use point has no area
-        if distance > max_block_m:
-            report[name]["far_from_blocks"] += 1
-            continue
-        amount = 1.0 if measure == "count" else feature[4] / 10_000
-        key = (int(block_coarse[index]), blocks[index]["district"])
-        amounts[name][key] = amounts[name].get(key, 0.0) + amount
-        report[name]["features"] += 1
-        report[name]["amount"] += amount
-    zones_with = {name: len({zone for zone, _ in amounts[name]}) for name in CATEGORIES}
-    for name in CATEGORIES:
-        report[name]["zones_with_any"] = zones_with[name]
+        points.append((lat, lng, group, students))
+    return points, skipped
+
+
+def aggregate(points, blocks, block_coarse, categories, max_block_m):
+    """Per category, the amount in each (coarse zone, district) pair.
+
+    points are (lat, lng, category, amount); blocks are those of fine_to_coarse.json (with
+    "lat", "lng", "district"), block_coarse their coarse zones. A point goes to its nearest
+    block, unless that is farther than max_block_m. Returns ({category: {(zone, district):
+    amount}}, report).
+    """
+    amounts = {name: {} for name in categories}
+    report = {name: {"features": 0, "far_from_blocks": 0, "amount": 0.0} for name in categories}
+    if points:
+        tree = cKDTree(to_xyz([(b["lat"], b["lng"]) for b in blocks]))
+        distances, nearest = tree.query(to_xyz([(lat, lng) for lat, lng, _, _ in points]))
+        for (_, _, name, amount), distance, index in zip(points, ground_m(distances), nearest):
+            if distance > max_block_m:
+                report[name]["far_from_blocks"] += 1
+                continue
+            key = (int(block_coarse[index]), blocks[index]["district"])
+            amounts[name][key] = amounts[name].get(key, 0.0) + amount
+            report[name]["features"] += 1
+            report[name]["amount"] += amount
+    for name in categories:
+        report[name]["zones_with_any"] = len({zone for zone, _ in amounts[name]})
         report[name]["amount"] = round(report[name]["amount"], 2)
-    return amounts, {"categories": report, "unclassified": unclassified, "max_block_m": max_block_m, "n_zones": n_zones}
+    return amounts, report

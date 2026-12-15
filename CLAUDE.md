@@ -10,6 +10,7 @@ There are two sets of outputs:
 - `nodes.json` / `graph.json` describe the **existing** route network (edges only where routes run, in meters).
 - `zones_tndp.json` / `graph_tndp.json` / `routes_existing.json` are the TNDP inputs on the OpenStreetMap street network: where buses *could* run, in bus minutes, with the existing routes as one solution. `docs/street_network.md` documents their method, assumptions and the latest figures; update it when results change.
 - `zones_coarse.json` / `graph_coarse.json` / `routes_existing_coarse.json` / `fine_to_coarse.json` are the coarse layer for the optimizer (~125 zones grouped from the fine ones). `docs/coarse_zoning.md` documents them the same way.
+- `od_v1_central.json` (+ `od_v1_central_demand.txt`, the n x n text matrix the optimizer's `read_matrix` loads) is the O-D demand between the coarse zones, "v1 (2017 base)", built by `od/build_od.py`; `od_v1_ensemble.json` is the manifest (seed, parameters, SHA-1) of its 44 ensemble members and its sensitivity variant, which are rebuilt rather than committed. `docs/od_matrix_plan.md` holds the data sources (INEI census commuting, PMUS, OSM POIs, ESCALE), method, calibration, the thesis validation tables, the v1 files, the enrolment rebuild, the 2025 scenario and open questions; update it when results change.
 
 ## Commands
 
@@ -28,6 +29,13 @@ python build_stops.py [settings.env]
 
 # Optional: download the Copernicus DEM tiles for DEM (build_stops.py also does it when missing)
 python dem.py [settings.env]
+
+# O-D matrix between the coarse zones (settings in od/od.env, KEY=VALUE arguments override them).
+# Writes od_v1_central, the ensemble, the sensitivity variant and the manifest (~20 s). Needs the
+# ESCALE Censo Educativo 2025 padron (Padron.dbf from 00_Padron.zip, docs/od_matrix_plan.md 6.1)
+# in data/escale/; the weekly Padron_web file has no enrolment column and is refused.
+# The 2025 scenario (od/v1_2025.env) needs od/targets/census_2025_district_population.csv
+python od/build_od.py [od/od.env] [KEY=VALUE ...]
 
 # 3. Serve the map and save hand-added stops to new_stops.json
 python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # open http://localhost:8000
@@ -169,5 +177,12 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 **Shared:**
 - `json_files.save_json` writes to a temp file and then `os.replace`s it. Use it for anything written to disk.
 - `geo.py` has the sphere distance helpers (`to_xyz`, `chord_m`, `ground_m`).
+
+**O-D matrix (`od/`, run separately with `python od/build_od.py`)**
+- `od/od.env` has its own settings table (`build_od.SETTINGS`, same parsing rules as `.env`; paths relative to `od/`). `od/targets/` holds the INEI 2017 work/study commuting per district (input) and the PMUS 2017 AM-peak PT trips generated/attracted per district (validation only: its origins are not residence-based), with a README of sources.
+- Productions = census workers + students by home district, attractions = the same by district of work/study (`build_od.read_census` derives both from the annex's balance, balance per 100 residents and retention), both scaled to `TOTAL_TRIPS` (PMUS 98,010 PT trips/h). Inside a district, productions are shared by block population among the (coarse zone, district) pairs; attractions by per-purpose proxies (`WORK_PROXIES`, `STUDY_*_PROXIES`: OSM POI categories, ESCALE enrolment from the padron file in `SCHOOLS` (a file or a folder with one; `pois.find_school_file`; v1 sets `SCHOOLS_REQUIRED=true`, so a missing padron stops the run, and its SHA-1 goes into `inputs_report.schools`); `a:1 b:2 | c:1` = first alternative with data). Points go to their nearest block's coarse zone and district (`od/pois.py`).
+- Doubly constrained gravity, exp(-beta x time) on the shortest `graph_coarse.json` bus times, balanced by Furness (`od/gravity.py`). Distances follow the same coarse paths, each coarse link taking the street length of the fastest `graph_tndp.json` path between its medoids. `BETA`: `time` (PMUS 34 min, the recommended one), `distance` (PMUS 3.4 km), `median` (old placeholder) or a number; every rule plus the census within-district reference is calibrated and reported on each run, with a per-district validation against the census and the PMUS maps.
+- v1: `BETA=time` gives the central matrix (`od_<OD_NAME>_central`); the ensemble is every `ENSEMBLE_BETA_FACTORS` multiplier of its beta x `ENSEMBLE_WEIGHT_DRAWS` seeded Dirichlet draws of the work-proxy weights (`od_v1_beta<m>_draw<NN>`, draw 00 = central weights); `SENSITIVITY_NHB_DISTRICT` adds the variant with the PMUS centre origins as non-home-based trips (`nhb_variant`). Before overwriting the central matrix the run prints how much it changed (`compare`), and the manifest check says how many members match their recorded hashes. `BETA=file:<od json>` freezes beta from another output (the 2025 scenario). `STATUS` is the label written into every file.
+- Zone order in the matrix = `zones_coarse.json` ids. Outputs are deterministic for a given `data/osm_pois.json` (committed; its download date is recorded) and seed. Ensemble members, the variant (`od_v1_beta*`, `od_v1_sensitivity*`), `od_provisional*` and `data/escale/` are git-ignored.
 
 `fetch_ids.py` is a legacy standalone script that nothing else imports. `new_stops.txt` is unused.

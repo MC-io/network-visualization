@@ -1,0 +1,21 @@
+ubigeo,district,pt_generated_trips_h,pt_attracted_trips_h,note
+040101,Arequipa,20585,28702,text p.53 rounds to 20600 / 28700
+040102,Alto Selva Alegre,10073,3615,text p.53 rounds generated to 10100
+040103,Cayma,5545,4650,third digit of generated hard to read (5545 or 5845)
+040104,Cerro Colorado,13945,14251,text p.53 rounds generated to 13900
+040105,Characato,711,343,
+040106,Chiguata,,,not labelled on the PMUS maps
+040107,Jacobo Hunter,4061,3557,
+040109,Mariano Melgar,6781,3891,
+040110,Miraflores,5749,5834,
+040111,Mollebaya,9,0,
+040112,Paucarpata,10400,7551,text p.53 gives 10400
+040115,Quequena,0,1,outside the coarse layer (no blocks in METRO_BOX)
+040116,Sabandia,221,187,
+040117,Sachaca,383,384,
+040122,Socabaya,4328,3307,
+040123,Tiabaya,776,516,generated hard to read (776 or 778)
+040124,Uchumayo,44,66,
+040126,Yanahuara,1914,2068,
+040128,Yura,1356,1099,first digit hard to read; 1 fits the PMUS totals (see docs/od_matrix_plan.md)
+040129,Jose Luis Bustamante y Rivero,10964,17774,text p.53 rounds generated to 11000

@@ -10,6 +10,7 @@ There are two sets of outputs:
 - `nodes.json` / `graph.json` describe the **existing** route network (edges only where routes run, in meters).
 - `zones_tndp.json` / `graph_tndp.json` / `routes_existing.json` are the TNDP inputs on the OpenStreetMap street network: where buses *could* run, in bus minutes, with the existing routes as one solution. `docs/street_network.md` documents their method, assumptions and the latest figures; update it when results change.
 - `zones_coarse.json` / `graph_coarse.json` / `routes_existing_coarse.json` / `fine_to_coarse.json` are the coarse layer for the optimizer (~125 zones grouped from the fine ones). `docs/coarse_zoning.md` documents them the same way.
+- `od_<name>.json` (+ `od_<name>_demand.txt`, the n x n text matrix the optimizer's `read_matrix` loads) is the estimated O-D demand between the coarse zones, built by `od/build_od.py`. `docs/od_matrix_plan.md` holds its data sources (PMUS, INEI census commuting, OSM POIs), method and open questions. Every matrix is labelled provisional (`PROVISIONAL=true`) until the calibration targets are checked; draw no conclusions from provisional matrices.
 
 ## Commands
 
@@ -28,6 +29,10 @@ python build_stops.py [settings.env]
 
 # Optional: download the Copernicus DEM tiles for DEM (build_stops.py also does it when missing)
 python dem.py [settings.env]
+
+# O-D matrix between the coarse zones (settings in od/od.env; the first run downloads the
+# OSM points of interest to data/osm_pois.json, ~1.5 min). Writes od_<OD_NAME>.json + _demand.txt
+python od/build_od.py [od/od.env]
 
 # 3. Serve the map and save hand-added stops to new_stops.json
 python serve_map.py stops.html [--new-stops new_stops.json] [--port 8000]   # open http://localhost:8000
@@ -169,5 +174,11 @@ Keep script output ASCII: the Windows console uses cp1252, and printing route na
 **Shared:**
 - `json_files.save_json` writes to a temp file and then `os.replace`s it. Use it for anything written to disk.
 - `geo.py` has the sphere distance helpers (`to_xyz`, `chord_m`, `ground_m`).
+
+**O-D matrix (`od/`, run separately with `python od/build_od.py`)**
+- `od/od.env` has its own settings table (`build_od.SETTINGS`, same parsing rules as `.env`; paths relative to `od/`). `od/targets/` holds the PMUS 2017 AM-peak PT trips generated/attracted per district and the INEI 2017 work/study commuting per district, with a README of sources.
+- Doubly constrained gravity, exp(-beta x cost) on the shortest `graph_coarse.json` bus times (`coarse.travel_times`), balanced by Furness (`od/gravity.py`); beta given, `median` (the optimizer's old ln 2 / median rule) or `calibrate` (bisection to `TARGET_MEAN_MIN`, PMUS 34 min).
+- Productions and attractions are district totals (PMUS) shared among the (coarse zone, district) pairs of the census blocks: productions by population, attractions by weighted proxies (population + OSM POI categories of `od/pois.py`, each POI given to its nearest block's coarse zone and district).
+- Zone order in the matrix = `zones_coarse.json` ids. Outputs are deterministic for a given `data/osm_pois.json` (committed; its download date is recorded). Provisional outputs (`od_provisional*`) are git-ignored.
 
 `fetch_ids.py` is a legacy standalone script that nothing else imports. `new_stops.txt` is unused.

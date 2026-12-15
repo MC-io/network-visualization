@@ -72,8 +72,23 @@ PURPOSES = {"work": "work_14plus", "study_3_12": "study_3_12", "study_13_18": "s
 PMUS_DESIRE_LINES = ["040104", "040102", "040112", "040129"]
 CENTRE = "040101"
 
+# Where the school enrolment file comes from: 00_Padron.zip (Padron.dbf, with TALUM) of the
+# MINEDU Censo Educativo 2025. The weekly Padron_web_*.zip of the "Padron de IIEE" page has
+# no enrolment column
+SCHOOLS_URL = "https://escale.minedu.gob.pe/documents/inicio/Bases%20de%20datos/A.%20Censo%20Educativo/2025/00_Padron.zip"
+
 
 # ----------------------------------------------------------------------------- inputs
+
+def file_sha1(path):
+    import hashlib
+
+    digest = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 def read_csv(path):
     with open(path, encoding="utf-8", newline="") as f:
@@ -276,10 +291,15 @@ def prepare(args, work_weights=None):
     proxies, poi_report = poi_module.aggregate(points, block_list, block_coarse, poi_module.CATEGORIES, args.poi_max_block_m)
     report["pois"] = {"downloaded": pois["downloaded"], "unclassified": unclassified, "categories": poi_report}
     school_file = poi_module.find_school_file(args.schools) if args.schools else None
+    if args.schools_required and not school_file:
+        raise ValueError(f"SCHOOLS_REQUIRED: no padron file in {args.schools}. Download 00_Padron.zip (Censo Educativo "
+                         f"2025) from {SCHOOLS_URL}, unzip Padron.dbf there (docs/od_matrix_plan.md, section 6.1)")
     school_pts, skipped = poi_module.school_points(school_file) if school_file else ([], 0)
     enrolment, school_report = poi_module.aggregate(school_pts, block_list, block_coarse, poi_module.ENROLMENT_CATEGORIES, args.poi_max_block_m)
     proxies |= enrolment
-    report["schools"] = {"file": Path(school_file).name if school_file else None, "rows_skipped": skipped, "categories": school_report}
+    report["schools"] = {"file": Path(school_file).name if school_file else None,
+                         "sha1": file_sha1(school_file) if school_file else None,
+                         "rows_skipped": skipped, "categories": school_report}
     proxies["population"] = pair_pop
 
     # Productions and attractions by purpose, from the census, weighted and summed
@@ -785,6 +805,7 @@ SETTINGS = {
     "DISTRICT_POPULATION": (_path, ""),
     "POIS": (_required_path, "../data/osm_pois.json"),
     "SCHOOLS": (_path, ""),
+    "SCHOOLS_REQUIRED": (_flag, "false"),
     "POI_MAX_BLOCK_M": (_number, "1000"),
     "WORK_PROXIES": (_proxies, "population:1"),
     "STUDY_3_12_PROXIES": (_proxies, "enrol_3_12:1 | education:1"),

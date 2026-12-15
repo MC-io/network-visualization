@@ -9,11 +9,12 @@ Doubly constrained gravity model on the coarse graph's bus times, balanced by Fu
 - deterrence exp(-beta x time), beta calibrated to the PMUS mean trip time or mean trip
   distance, or ln 2 / median time (the optimizer's placeholder rule).
 
-The PMUS district maps are used only to validate. Every matrix written is labelled
-provisional until the calibration targets are checked (PROVISIONAL=true). Method,
-sources and open questions: docs/od_matrix_plan.md.
+The PMUS district maps are used only to validate. Besides the central matrix, the run
+writes an ensemble (beta multipliers x work-proxy weight draws, seeded), a sensitivity
+variant with non-home-based centre origins, and a manifest with the SHA-1 of every matrix.
+Method, sources, validation and the 2025 scenario: docs/od_matrix_plan.md.
 
-    python od/build_od.py [settings.env]      # default: od/od.env
+    python od/build_od.py [settings.env] [KEY=VALUE ...]      # default: od/od.env
 """
 
 import csv
@@ -109,6 +110,9 @@ def district_scale_factors(path, pop_2017):
     """district -> newer population / 2017 block population (empty path: no scaling)."""
     if not path:
         return {}
+    if not Path(path).is_file():
+        raise ValueError(f"DISTRICT_POPULATION file {path} not found: make it from the census 2025 district "
+                         f"populations (template: od/targets/census_2025_district_population.template.csv)")
     newer = {row["ubigeo"].zfill(6): float(row["population"]) for row in read_csv(path) if row["population"]}
     missing = sorted(set(pop_2017) - set(newer))
     if missing:
@@ -271,10 +275,11 @@ def prepare(args, work_weights=None):
     points, unclassified = poi_module.poi_points(pois)
     proxies, poi_report = poi_module.aggregate(points, block_list, block_coarse, poi_module.CATEGORIES, args.poi_max_block_m)
     report["pois"] = {"downloaded": pois["downloaded"], "unclassified": unclassified, "categories": poi_report}
-    school_pts, skipped = poi_module.school_points(args.schools) if args.schools else ([], 0)
+    school_file = poi_module.find_school_file(args.schools) if args.schools else None
+    school_pts, skipped = poi_module.school_points(school_file) if school_file else ([], 0)
     enrolment, school_report = poi_module.aggregate(school_pts, block_list, block_coarse, poi_module.ENROLMENT_CATEGORIES, args.poi_max_block_m)
     proxies |= enrolment
-    report["schools"] = {"file": bool(args.schools), "rows_skipped": skipped, "categories": school_report}
+    report["schools"] = {"file": Path(school_file).name if school_file else None, "rows_skipped": skipped, "categories": school_report}
     proxies["population"] = pair_pop
 
     # Productions and attractions by purpose, from the census, weighted and summed
@@ -413,37 +418,123 @@ def print_validation(v):
 
 # ----------------------------------------------------------------------------- run
 
-def run(args, beta_factor=1.0, work_weights=None, beta_value=None):
-    inputs = prepare(args, work_weights)
-    rules = betas(inputs, args)
-    if beta_value is not None:
-        beta, rule = beta_value, "ensemble member"
-    elif args.beta in rules:
-        beta, rule = rules[args.beta][0] * beta_factor, rules[args.beta][1]
-    else:
-        beta, rule = float(args.beta) * beta_factor, "given"
-    matrix, iterations, error = balance(inputs, beta)
-    comparison = {}
-    for name, (b, description) in rules.items():
-        comparison[name] = summary(balance(inputs, b)[0], inputs, b, description)
-    main = summary(matrix, inputs, beta, rule) | {"furness_iterations": iterations, "furness_max_relative_error": float(f"{error:.3g}")}
-    if args.beta in comparison and beta_factor == 1.0 and beta_value is None:
-        comparison[args.beta]["main"] = True
+def read_pmus(path):
     pmus = {}
-    for row in read_csv(args.pmus_validation) if args.pmus_validation else []:
+    for row in read_csv(path) if path else []:
         if row["pt_generated_trips_h"].strip():
             pmus[row["ubigeo"].zfill(6)] = (float(row["pt_generated_trips_h"]), float(row["pt_attracted_trips_h"]))
+    return pmus
+
+
+def central(args):
+    """The central matrix, with every beta rule calibrated and reported next to it."""
+    inputs = prepare(args)
+    rules = betas(inputs, args)
+    if args.beta in rules:
+        beta, rule = rules[args.beta]
+    elif args.beta.startswith("file:"):
+        source = args.beta[5:]
+        beta, rule = load_json(source)["settings"]["beta"], f"frozen from {Path(source).name}"
+    else:
+        beta, rule = float(args.beta), "given"
+    matrix, iterations, error = balance(inputs, beta)
+    comparison = {name: summary(balance(inputs, b)[0], inputs, b, description) for name, (b, description) in rules.items()}
+    if args.beta in comparison:
+        comparison[args.beta]["main"] = True
+    return finish(args, inputs, matrix, beta, rule, iterations, error, comparison)
+
+
+def finish(args, inputs, matrix, beta, rule, iterations=None, error=None, comparison=None):
+    main = summary(matrix, inputs, beta, rule)
+    if iterations is not None:
+        main |= {"furness_iterations": iterations, "furness_max_relative_error": float(f"{error:.3g}")}
     return SimpleNamespace(inputs=inputs, matrix=matrix, beta=beta, rule=rule, main=main, comparison=comparison,
-                           validation=validation(matrix, inputs, pmus))
+                           validation=validation(matrix, inputs, read_pmus(args.pmus_validation)))
 
 
-def save(args, result, name, extra=None):
+def nhb_variant(args, base):
+    """Sensitivity variant: the PMUS centre origins that home-based productions miss, added as
+    non-home-based trips.
+
+    The home-based matrix is scaled to TOTAL_TRIPS - N, so the total stays the PMUS one. The N
+    extra origins start in the zones of SENSITIVITY_NHB_DISTRICT, shared by their attractions,
+    and go to destinations by attraction with the same beta (origin-constrained gravity).
+    """
+    inputs, district = base.inputs, args.sensitivity_nhb_district
+    zones_in = np.array([d == district for d in inputs.zone_district])
+    if args.sensitivity_nhb_trips == "auto":
+        pmus = read_pmus(args.pmus_validation)
+        scale = args.total_trips / sum(g for g, _ in pmus.values())
+        extra = pmus[district][0] * scale - float(base.matrix[zones_in].sum())
+    else:
+        extra = float(args.sensitivity_nhb_trips)
+    if extra <= 0:
+        raise ValueError(f"no extra origins to add in {district} ({extra:.0f})")
+    origins = np.where(zones_in, inputs.attractions, 0.0)
+    origins *= extra / origins.sum()
+    weights = inputs.attractions[None, :] * np.exp(-base.beta * inputs.cost)
+    nhb = origins[:, None] * weights / weights.sum(axis=1, keepdims=True)
+    matrix = base.matrix * (args.total_trips - extra) / args.total_trips + nhb
+    result = finish(args, inputs, matrix, base.beta, base.rule + "; + non-home-based centre origins")
+    result.nhb = {"district": district, "extra_origins": round(extra, 1), "home_based_total": round(args.total_trips - extra, 1)}
+    return result
+
+
+def compare(new, old_path):
+    """How much a new matrix differs from the one in old_path (same zones)."""
+    old = load_json(old_path)
+    a, b = np.array(old["matrix"]), new.matrix
+    moved = 0.5 * np.abs(b - a).sum() / b.sum()
+    old_attr, new_attr = a.sum(0), b.sum(0)
+    big = old_attr >= 10  # relative changes only where the zone attracts at least 10 trips
+    zone_change = np.abs(new_attr - old_attr)[big] / old_attr[big]
+    return {
+        "against": Path(old_path).name,
+        "beta": [old["settings"]["beta"], round(new.beta, 6)],
+        "share_of_trips_moved": round(float(moved), 4),
+        "cell_correlation": round(float(np.corrcoef(a.ravel(), b.ravel())[0, 1]), 4),
+        "largest_cell_change_trips": round(float(np.abs(b - a).max()), 1),
+        "zone_attraction_median_relative_change": round(float(np.median(zone_change)), 4),
+        "zone_attraction_p90_relative_change": round(float(np.quantile(zone_change, 0.9)), 4),
+        "zone_attraction_largest_change_trips": round(float(np.abs(new_attr - old_attr).max()), 1),
+        "zone_production_largest_change_trips": round(float(np.abs(b.sum(1) - a.sum(1)).max()), 1),
+        "mean_time_min": [old["checks"]["mean_time_min"], new.main["mean_time_min"]],
+        "mean_distance_km": [old["checks"]["mean_distance_km"], new.main["mean_distance_km"]],
+        "intra_district_share": [old["checks"]["intra_district_share"], new.main["intra_district_share"]],
+        "desire_lines_to_centre": [[round(v["to_centre"]) for v in old["validation"]["pmus_desire_lines_trips_h"].values()],
+                                   [round(v["to_centre"]) for v in new.validation["pmus_desire_lines_trips_h"].values()]],
+    }
+
+
+def print_change(change):
+    print(f"\nChange against the previous {change['against']}:")
+    print(f"  beta {change['beta'][0]} -> {change['beta'][1]}; trips that change cell: {change['share_of_trips_moved']:.1%}; "
+          f"cell correlation {change['cell_correlation']}; largest cell change {change['largest_cell_change_trips']:,.0f} trips")
+    print(f"  zone attractions (zones with >= 10 trips): median change {change['zone_attraction_median_relative_change']:.1%}, "
+          f"90th percentile {change['zone_attraction_p90_relative_change']:.1%}; largest change "
+          f"{change['zone_attraction_largest_change_trips']:,.0f} trips (productions: {change['zone_production_largest_change_trips']:,.0f})")
+    print(f"  mean time {change['mean_time_min'][0]} -> {change['mean_time_min'][1]} min; mean distance "
+          f"{change['mean_distance_km'][0]} -> {change['mean_distance_km'][1]} km; within district "
+          f"{change['intra_district_share'][0]:.1%} -> {change['intra_district_share'][1]:.1%}")
+    print(f"  desire lines to the centre (CC, ASA, Paucarpata, JLByR): {change['desire_lines_to_centre'][0]} -> "
+          f"{change['desire_lines_to_centre'][1]}")
+
+
+def matrix_text(matrix):
+    return "\n".join(" ".join(f"{v:.4f}" for v in row) for row in matrix) + "\n"
+
+
+def save(args, result, suffix, variant, extra=None):
+    """Write od_<OD_NAME>_<suffix>.json (+ the n x n text matrix); returns (path, sha1 of the text)."""
+    import hashlib
+
+    name = f"{args.od_name}_{suffix}"
     out = Path(args.output_dir).resolve() / f"od_{name}.json"
     inputs = result.inputs
     data = {
-        "status": "PROVISIONAL: not calibrated or checked against the targets; do not draw conclusions from it"
-        if args.provisional else "calibrated",
-        "provisional": args.provisional,
+        "status": args.status,
+        "provisional": args.status.lower().startswith("provisional"),
+        "variant": variant,
         "name": name,
         "units": args.units,
         "zones_file": "zones_coarse.json",
@@ -455,64 +546,104 @@ def save(args, result, name, extra=None):
             "total_trips": args.total_trips,
             "purpose_weights": args.purpose_weights,
             "attraction_proxies_used": inputs.report["proxies_used"],
-            "district_population": bool(args.district_population),
-            "schools": bool(args.schools),
+            "district_population": Path(args.district_population).name if args.district_population else None,
+            "schools": inputs.report["schools"]["file"],
             "poi_max_block_m": args.poi_max_block_m,
             "access_time": args.access_time,
             "intrazonal": args.intrazonal,
             "intrazonal_factor": args.intrazonal_factor,
             "beta": round(result.beta, 6),
-            "beta_rule": args.beta,
+            "beta_rule": args.beta if not args.beta.startswith("file:") else "file:" + Path(args.beta[5:]).name,
             "beta_description": result.rule,
         },
-        "productions": [round(float(v), 4) for v in inputs.productions],
-        "attractions": [round(float(v), 4) for v in inputs.attractions],
+        "productions": [round(float(v), 4) for v in result.matrix.sum(axis=1)],
+        "attractions": [round(float(v), 4) for v in result.matrix.sum(axis=0)],
         "checks": result.main,
-        "beta_comparison": result.comparison,
-        "validation": result.validation,
-        "inputs_report": inputs.report,
-        "matrix": [[round(float(v), 4) for v in row] for row in result.matrix],
     }
+    if result.comparison:
+        data["beta_comparison"] = result.comparison
+    data |= {"validation": result.validation, "inputs_report": inputs.report}
     if extra:
-        data["ensemble_member"] = extra
+        data |= extra
+    data["matrix"] = [[round(float(v), 4) for v in row] for row in result.matrix]
     save_json(data, out)
+    text = matrix_text(result.matrix)
     if args.demand_txt:
         txt = out.with_name(f"od_{name}_demand.txt")
         tmp = txt.with_name(txt.name + ".tmp")
-        tmp.write_text("\n".join(" ".join(f"{v:.4f}" for v in row) for row in result.matrix) + "\n", encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         tmp.replace(txt)
-    return out
+    return out, hashlib.sha1(text.encode()).hexdigest()
+
+
+def weight_draws(args, centre_weights):
+    """Draw 0 = the central work-proxy weights; draws 1..N Dirichlet around them (seeded)."""
+    rng = np.random.default_rng(args.ensemble_seed)
+    names = list(centre_weights)
+    centre = np.array([centre_weights[k] for k in names])
+    sets = [dict(centre_weights)]
+    for _ in range(args.ensemble_weight_draws):
+        draw = rng.dirichlet(centre * args.ensemble_concentration)
+        sets.append({k: round(float(w), 4) for k, w in zip(names, draw)})
+    return sets
 
 
 def ensemble(args, base):
-    """Members over beta factors x work-proxy weight draws (Dirichlet around the weights, seeded)."""
-    if not args.ensemble_beta_factors and not args.ensemble_weight_draws:
-        return
-    rng = np.random.default_rng(args.ensemble_seed)
-    names = list(base.inputs.work_weights)
-    centre = np.array([base.inputs.work_weights[k] for k in names])
-    weight_sets = [dict(base.inputs.work_weights)]
-    for _ in range(args.ensemble_weight_draws):
-        draw = rng.dirichlet(centre * args.ensemble_concentration)
-        weight_sets.append({k: round(float(w), 4) for k, w in zip(names, draw)})
-    factors = args.ensemble_beta_factors or [1.0]
-    print(f"\nEnsemble: {len(factors)} beta factor(s) x {len(weight_sets)} work-proxy weight set(s)")
-    print(f"  {'member':<8}{'beta':>8}{'mean min':>10}{'mean km':>9}{'in district':>13}")
-    k = 0
-    for w_index, weights in enumerate(weight_sets):
-        for factor in factors:
-            k += 1
-            result = run(args, work_weights=weights, beta_value=base.beta * factor)
+    """Members: every beta multiplier x every work-proxy weight draw, at the central beta x
+    multiplier. Files od_<OD_NAME>_beta<m>_draw<NN>; returns the manifest entries."""
+    if not args.ensemble_beta_factors:
+        return []
+    sets = weight_draws(args, base.inputs.work_weights)
+    print(f"\nEnsemble: {len(args.ensemble_beta_factors)} beta multipliers x {len(sets)} work-proxy weight sets "
+          f"(seed {args.ensemble_seed})")
+    print(f"  {'file':<34}{'beta':>8}{'mean min':>10}{'mean km':>9}{'in district':>13}")
+    members = []
+    for draw, weights in enumerate(sets):
+        inputs = base.inputs if draw == 0 else prepare(args, weights)
+        for factor in args.ensemble_beta_factors:
+            beta = base.beta * factor
+            matrix, iterations, error = balance(inputs, beta)
+            result = finish(args, inputs, matrix, beta, f"central beta x {factor:g}", iterations, error)
+            member = {"beta_multiplier": factor, "beta": round(beta, 6), "draw": draw, "seed": args.ensemble_seed,
+                      "concentration": args.ensemble_concentration, "work_weights": weights}
+            out, sha1 = save(args, result, f"beta{factor:g}_draw{draw:02d}", "ensemble member", {"ensemble_member": member})
             m = result.main
-            print(f"  {k:<8}{result.beta:>8.4f}{m['mean_time_min']:>10.1f}{m['mean_distance_km']:>9.2f}{m['intra_district_share']:>13.1%}")
-            save(args, result, f"{args.od_name}_m{k:02d}", {"beta_factor": factor, "work_weight_set": w_index,
-                                                            "work_weights": weights, "seed": args.ensemble_seed})
+            members.append({"file": out.name, **member, "mean_time_min": m["mean_time_min"],
+                            "mean_distance_km": m["mean_distance_km"], "intra_district_share": m["intra_district_share"],
+                            "demand_txt_sha1": sha1})
+            print(f"  {out.name:<34}{beta:>8.4f}{m['mean_time_min']:>10.1f}{m['mean_distance_km']:>9.2f}{m['intra_district_share']:>13.1%}")
+    return members
+
+
+def write_manifest(args, base, base_sha1, members, nhb):
+    """od_<OD_NAME>_ensemble.json: how the central matrix, the members and the sensitivity
+    variant were built, with the SHA-1 of each text matrix so a rebuild can be checked."""
+    path = Path(args.output_dir).resolve() / f"od_{args.od_name}_ensemble.json"
+    previous = load_json(path) if path.exists() else None
+    data = {
+        "status": args.status,
+        "central": {"file": f"od_{args.od_name}_central.json", "beta": round(base.beta, 6), "demand_txt_sha1": base_sha1},
+        "ensemble": {"beta_multipliers": args.ensemble_beta_factors, "weight_draws": args.ensemble_weight_draws,
+                     "concentration": args.ensemble_concentration, "seed": args.ensemble_seed, "members": members},
+        "sensitivity_nhb_centre": nhb,
+        "how_to_rebuild": "python od/build_od.py (settings in od/od.env); the hashes identify each text matrix",
+    }
+    save_json(data, path)
+    if previous:
+        old = {m["file"]: m["demand_txt_sha1"] for m in previous["ensemble"]["members"]}
+        same = sum(old.get(m["file"]) == m["demand_txt_sha1"] for m in members)
+        print(f"\nManifest {path.name}: {same} of {len(members)} members identical to the previous build")
+    return path
 
 
 # ----------------------------------------------------------------------------- settings
 
-def load_settings(path):
+def load_settings(path, overrides=()):
+    """Settings from the .env-style file, with KEY=VALUE overrides from the command line."""
     raw = read_env(path)
+    for item in overrides:
+        key, _, text = item.partition("=")
+        raw[key.strip()] = text.strip()
     unknown = set(raw) - set(SETTINGS)
     if unknown:
         raise ValueError(f"{path}: unknown setting(s) {', '.join(sorted(unknown))}; expected {', '.join(SETTINGS)}")
@@ -535,6 +666,8 @@ def load_settings(path):
     }
     if args.beta == "time" and args.target_mean_min <= 0 or args.beta == "distance" and args.target_mean_km <= 0:
         raise ValueError(f"{path}: BETA={args.beta} needs its target (TARGET_MEAN_MIN or TARGET_MEAN_KM)")
+    if args.beta.startswith("file:"):
+        args.beta = "file:" + str(folder / args.beta[5:])
     return args
 
 
@@ -576,7 +709,17 @@ def _choice(*options):
 def _beta(text, _):
     if text in ("time", "distance", "median"):
         return text
+    if text.startswith("file:"):  # the beta of another output (e.g. frozen from the 2017 base)
+        if not text[5:]:
+            raise ValueError
+        return text
     if float(text) <= 0:
+        raise ValueError
+    return text
+
+
+def _nhb_trips(text, _):
+    if text != "auto" and float(text) <= 0:
         raise ValueError
     return text
 
@@ -658,27 +801,33 @@ SETTINGS = {
     "ENSEMBLE_WEIGHT_DRAWS": (_positive_int, "0"),
     "ENSEMBLE_CONCENTRATION": (_number, "50"),
     "ENSEMBLE_SEED": (_positive_int, "1"),
+    "SENSITIVITY_NHB_DISTRICT": (lambda text, _: text, ""),
+    "SENSITIVITY_NHB_TRIPS": (_nhb_trips, "auto"),
     "UNITS": (lambda text, _: text, "trips"),
+    "STATUS": (lambda text, _: text or "provisional", "provisional"),
     "OD_NAME": (_name, "provisional"),
     "OUTPUT_DIR": (_required_path, ".."),
     "DEMAND_TXT": (_flag, "true"),
-    "PROVISIONAL": (_flag, "true"),
 }
 
 
 if __name__ == "__main__":
-    env_path = sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("od.env")
+    # python od/build_od.py [settings.env] [KEY=VALUE ...]
+    cli = sys.argv[1:]
+    env_path = cli.pop(0) if cli and "=" not in cli[0] else Path(__file__).with_name("od.env")
     if not Path(env_path).is_file():
         sys.exit(f"Settings file {env_path} not found")
     try:
-        args = load_settings(env_path)
+        args = load_settings(env_path, cli)
     except ValueError as error:
         sys.exit(str(error))
-    print(f"Settings from {env_path}")
-    if args.provisional:
-        print("PROVISIONAL run: the matrices written are labelled provisional (see docs/od_matrix_plan.md)")
+    print(f"Settings from {env_path}" + (f", overridden by {' '.join(cli)}" if cli else ""))
+    print(f"Status of the matrices written: {args.status}")
 
-    result = run(args)
+    try:
+        result = central(args)
+    except ValueError as error:
+        sys.exit(str(error))
     inputs = result.inputs
     rep = inputs.report
     print(f"\nZones: {len(inputs.zones)}, districts: {len(inputs.districts)}; census districts without blocks "
@@ -688,15 +837,38 @@ if __name__ == "__main__":
           f"both scaled to {args.total_trips:,.0f} trips")
     if inputs.scale:
         print("  Population scaled by district: " + ", ".join(f"{DISTRICT_NAMES[d]} x{s:.3f}" for d, s in sorted(inputs.scale.items())))
-    print(f"  POIs downloaded {rep['pois']['downloaded']}; school file: {'yes' if rep['schools']['file'] else 'none'}")
+    schools = rep["schools"]
+    print(f"  POIs downloaded {rep['pois']['downloaded']}; enrolment file: "
+          + (f"{schools['file']} ({sum(c['features'] for c in schools['categories'].values()):,} schools used, "
+             f"{schools['rows_skipped']:,} rows skipped)" if schools["file"] else "none (study attractions use OSM school counts)"))
     for purpose, weights in rep["proxies_used"].items():
         print(f"  Attraction proxies, {purpose}: " + ", ".join(f"{k} {v:.2f}" for k, v in weights.items()))
     if rep.get("population_fallback"):
         print(f"  Shared by population (no proxy in the district): {', '.join(rep['population_fallback'])}")
-    print(f"\nod_{args.od_name}: beta {result.beta:.4f} ({result.rule}); Furness {result.main['furness_iterations']} "
+    print(f"\nod_{args.od_name}_central: beta {result.beta:.6f} ({result.rule}); Furness {result.main['furness_iterations']} "
           f"iterations, max error {result.main['furness_max_relative_error']}")
     print_comparison(result.comparison)
     print_validation(result.validation)
-    out = save(args, result, args.od_name)
-    print(f"\nSaved {out}" + (" (+ demand .txt for the optimizer)" if args.demand_txt else ""))
-    ensemble(args, result)
+
+    previous = Path(args.output_dir).resolve() / f"od_{args.od_name}_central.json"
+    change = compare(result, previous) if previous.exists() else None
+    out, central_sha1 = save(args, result, "central", "central")
+    print(f"\nSaved {out}" + (" (+ the n x n text matrix for the optimizer)" if args.demand_txt else ""))
+    if change:
+        print_change(change)
+
+    nhb = None
+    if args.sensitivity_nhb_district:
+        variant = nhb_variant(args, result)
+        label = (f"sensitivity variant: + {variant.nhb['extra_origins']:,.0f} non-home-based origins in "
+                 f"{DISTRICT_NAMES[variant.nhb['district']]} (the PMUS centre origins the census-based matrix lacks)")
+        out_nhb, sha1 = save(args, variant, "sensitivity_nhb_centre", label, {"sensitivity": variant.nhb})
+        print(f"\nSensitivity variant {out_nhb.name}: {label}")
+        print_validation(variant.validation)
+        nhb = {"file": out_nhb.name, **variant.nhb, "demand_txt_sha1": sha1,
+               "mean_time_min": variant.main["mean_time_min"], "intra_district_share": variant.main["intra_district_share"]}
+
+    members = ensemble(args, result)
+    if members or nhb:
+        manifest = write_manifest(args, result, central_sha1, members, nhb)
+        print(f"Saved {manifest}")

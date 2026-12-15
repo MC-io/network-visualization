@@ -6,6 +6,8 @@ All accessed 2026-12-14.
 - `inei_2017_commuting_district.csv` is an **input**: workers and students by home district
   (productions) and by district of work or study (attractions), and the share staying in
   their district (validation).
+- `census_2025_district_population.template.csv`: copy to `census_2025_district_population.csv`
+  and fill in the census 2025 populations to build the 2025 scenario (`od/v1_2025.env`).
 - `pmus_2017_pt_am_peak_district.csv` is used **for validation only**: its "generated"
   figures are AM-peak origins, not residence-based productions (plan, section 2.3).
 

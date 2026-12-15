@@ -5,17 +5,17 @@ The optimizer (nsga-2-test) needs an origin-destination (O-D) demand matrix betw
 is public. This document plans an **estimated** matrix: a doubly constrained gravity
 (entropy-maximising) model on the coarse graph, calibrated to public figures.
 
-**Status: method set, calibration bounded, still provisional.** Trip generation and
-attraction come from the census 2017 commuting tables (workers and students by home and by
-destination district), scaled to the PMUS total of public-transport trips in the AM peak.
-The PMUS district maps are used only to validate.
-- β is calibrated to the PMUS mean trip time, and the distance and census alternatives are reported next to it (sections 4-5).
-- Section 6 recommends one setting and lists what changes once census 2025 and school enrolment are added.
-- Every matrix written stays labelled **provisional** (`"provisional": true`) until the data of section 7 are in.
+**Status: v1 (2017 base).** `od_v1_central.json` is the matrix for the optimizer.
+- Trip generation and attraction come from the census 2017 commuting tables (workers and students by home and by destination district), scaled to the PMUS total of 98,010 public-transport trips in the AM peak hour.
+- β = 0.059758/min, calibrated to the PMUS mean trip time.
+- The PMUS district maps are used only to validate (section 5).
+- Section 6 covers:
+  - the central matrix, the 44-member ensemble and the sensitivity variant for the missing centre origins;
+  - how to add the school enrolment file;
+  - the 2025 scenario, ready but not built.
 
-Draw no conclusions about the network from the provisional matrices, nor from the
-optimizer's old placeholder (gravity with production = attraction = population, β = ln 2 /
-median time).
+The optimizer's old placeholder (gravity with production = attraction = population, β =
+ln 2 / median time) is superseded; draw no conclusions from it.
 
 Every figure here gives its source, year and page. All web sources were accessed on
 **2026-12-14**. "Printed p." is the page number printed on the page; the PDF page is given
@@ -26,8 +26,8 @@ Contents:
 2. [Figures extracted](#2-figures-extracted)
 3. [Method](#3-method)
 4. [Calibration results](#4-calibration-results)
-5. [Validation](#5-validation)
-6. [Recommendation](#6-recommendation)
+5. [Validation (v1, 2017 base)](#5-validation-v1-2017-base)
+6. [The v1 matrices (2017 base)](#6-the-v1-matrices-2017-base)
 7. [Open questions and data to get manually](#7-open-questions-and-data-to-get-manually)
 8. [Code](#8-code)
 9. [References](#9-references)
@@ -45,7 +45,7 @@ Uses: **P** = trip production, **A** = trip attraction, **C** = calibration or v
 | INEI Censos Nacionales 2025 | District population 2025 (INEI says Arequipa department ~1.815 million; press reports Cerro Colorado ~262 thousand) | District | 2025 | District results published July 2026 according to the press. The INEI news page on gob.pe returned **HTTP 418** to the fetch tool, so not retrieved: <https://www.gob.pe/institucion/inei/noticias/1420177-censos-nacionales-2025-poblacion-total-de-arequipa-alcanza-1-millon-815-mil-habitantes> | Public | Manual (minutes) | P (2025 update) |
 | 2007 household O-D survey (ALG/TMB/INYPSA) and its updates (TARYET 2013; SNIP 77545 feasibility study, TransCAD model) | Household O-D survey of 4,100 households (also "4,000"), 184 zones, trip purposes, daily trips per person; an O-D matrix used in the BRT studies | 184 zones | Dec 2007 | Described in MPA, *Actualización del Plan Regulador de Rutas* (2015), printed p.3 and pp.10-11: <https://www.muniarequipa.gob.pe/descargas/transportes/plan_regulador_2015.pdf>. The survey itself is not public: request MPA / SITransporte | Unknown | Request | P (trip rates by purpose), C (old) |
 | PDM 2025-2045 and PAT 2025-2045 (IMPLA) | Mobility diagnosis; possibly O-D or "zonas de transporte" annexes | Unknown | 2025-2026 | **Not found.** impla.gob.pe serves a bare directory index instead of a site. The press reports the final PDM was due July 2026 and IMPLA committed to publish it on 2026-11-06 (Congress note, not verified that it happened). No Google Drive folder was found by search | Unknown | Manual | Unknown |
-| **MINEDU ESCALE, Padrón de instituciones educativas 2025** | Every school with **enrolment (`TALUM`)** and coordinates (`NLAT_IE`, `NLONG_IE`) (verified in the 2025 dictionary, `PADRON.DBF`) | Point | 2025 | Dictionary: <https://escale.minedu.gob.pe/documents/inicio/Bases%20de%20datos/A.%20Censo%20Educativo/2025/00_Diccionario%20marco%20censal%202025.pdf>; files from ESCALE "Padrón de IIEE" (<https://escale.minedu.gob.pe/web/inicio/padron-de-iiee>) | Public; licence not stated | Manual download (~1 h incl. processing) | A (education), C |
+| **MINEDU ESCALE, Padrón de instituciones educativas 2025** | Every school with **enrolment (`TALUM`)** and coordinates (`NLAT_IE`, `NLONG_IE`) (verified in the 2025 dictionary, `PADRON.DBF`) | Point | 2025 | Dictionary: <https://escale.minedu.gob.pe/documents/inicio/Bases%20de%20datos/A.%20Censo%20Educativo/2025/00_Diccionario%20marco%20censal%202025.pdf>. Data: `00_Padron.zip` in the same folder (11 MB, has `TALUM`). The weekly `Padron_web_*.zip` of the "Padrón de IIEE" page has **no** enrolment | Public; licence not stated | **Done**: downloaded 2026-12-15, effect measured (6.1); not part of v1 | A (education) |
 | SUNEDU / universities | Higher-education enrolment by campus | Campus | recent | Not checked | - | Manual | A |
 | RENIPRESS (SUSALUD) / MINSA REUNIS "Datos abiertos" | Health facilities with category; coordinates unconfirmed | Point or district | recent | Not verified: no download with coordinates found by search. Look in REUNIS "Datos Abiertos" and datosabiertos.gob.pe | Public | Manual | A (health) |
 | INEI V Censo Nacional Económico 2022 (CENEC), Arequipa volume | Establishments, output, employed persons | **Province only** in the published volume (checked: all tables are by province or activity) | 2021-2022 | <https://www.inei.gob.pe/media/MenuRecursivo/publicaciones_digitales/Est/Lib1979/libro04.pdf>. District level needs INEI microdata or a request | Public | Request | A (jobs) |
@@ -316,10 +316,9 @@ with a full Furness balancing at every step.
 
 ## 4. Calibration results
 
-These come from the committed settings (`od/od.env`): census productions and attractions,
-OSM proxies, no school file, 2017 populations. The matrix is still **provisional**
-(section 6). Times are in minutes on the coarse graph, distances in km along the same
-paths.
+These come from the v1 settings (`od/od.env`): census productions and attractions, OSM
+proxies, no school file, 2017 populations. Times are in minutes on the coarse graph,
+distances in km along the same paths.
 
 | Rule | β (1/min) | Mean time | Median time | Mean distance | Median distance | Intrazonal | Within district |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -355,182 +354,321 @@ What the calibration shows:
 - **The census reference falls in between.** The β that reproduces the census within-district share (0.101) lies between the two PMUS values, closer to the distance one.
 - **The placeholder rule is far off.** It gives β = 0.0099, a sixth of the time-calibrated value. Trips then average 67 min, twice the PMUS mean, and only 13% stay within their district.
 
-## 5. Validation
+## 5. Validation (v1, 2017 base)
 
-### 5.1 Per district, with the time-calibrated β
+All figures are for the v1 central matrix (`od_v1_central.json`) unless a table says
+otherwise:
+- census productions and attractions, scaled to 98,010 PT trips/h;
+- β = 0.059758/min, calibrated to the PMUS mean trip time;
+- OSM attraction proxies, no enrolment file.
 
-The PMUS columns are scaled to the model total (98,010). "Stay" is the share of the
-district's productions that end in the same district. The census stay share is
-purpose-weighted over the work and study groups.
+The PMUS figures are scaled to the same total. "Stay" is the share of a district's trips
+that end in the same district.
 
-| District | P model | PMUS generated | A model | PMUS attracted | Stay, model | Stay, census (work+study) | Census work | Census study |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Arequipa | 5,697 | 20,620 | 24,961 | 28,765 | 61.0% | 70.1% | 69.9% | 70.5% |
-| Alto Selva Alegre | 8,241 | 10,090 | 4,143 | 3,623 | 28.5% | 40.8% | 37.9% | 44.6% |
-| Cayma | 8,937 | 5,554 | 6,507 | 4,660 | 31.4% | 47.4% | 44.8% | 51.1% |
-| Cerro Colorado | 18,530 | 13,968 | 14,668 | 14,282 | 56.2% | 58.4% | 58.4% | 58.4% |
-| Characato | 1,253 | 712 | 635 | 344 | 20.6% | 38.5% | 42.5% | 32.8% |
-| Chiguata | 265 | | 206 | | 11.2% | 54.9% | 62.5% | 41.8% |
-| Jacobo Hunter | 4,564 | 4,068 | 2,563 | 3,565 | 31.4% | 47.6% | 42.8% | 54.0% |
-| Mariano Melgar | 5,804 | 6,792 | 3,875 | 3,900 | 23.7% | 45.7% | 43.0% | 49.8% |
-| Miraflores | 5,895 | 5,759 | 4,117 | 5,847 | 17.5% | 41.9% | 42.9% | 40.3% |
-| Mollebaya | 450 | 9 | 212 | 0 | 14.9% | 39.2% | 44.6% | 30.3% |
-| Paucarpata | 12,439 | 10,418 | 8,334 | 7,568 | 38.5% | 48.2% | 47.3% | 49.5% |
-| Sabandía | 350 | 221 | 236 | 187 | 7.9% | 36.4% | 38.8% | 33.0% |
-| Sachaca | 2,325 | 384 | 2,071 | 385 | 26.1% | 42.1% | 41.5% | 43.0% |
-| Socabaya | 7,179 | 4,335 | 4,348 | 3,314 | 31.4% | 44.3% | 43.1% | 46.0% |
-| Tiabaya | 1,444 | 777 | 1,420 | 517 | 43.1% | 56.3% | 55.5% | 57.3% |
-| Uchumayo | 1,300 | 44 | 1,699 | 66 | 80.0% | 54.1% | 55.3% | 52.6% |
-| Yanahuara | 2,410 | 1,917 | 5,478 | 2,072 | 19.7% | 39.2% | 38.2% | 40.6% |
-| Yura | 3,091 | 1,358 | 2,045 | 1,101 | 43.4% | 52.3% | 46.5% | 61.0% |
-| José Luis Bustamante y Rivero | 7,838 | 10,982 | 10,493 | 17,813 | 39.0% | 43.9% | 43.0% | 45.1% |
-| **City** | 98,010 | 98,010 | 98,010 | 98,010 | **38.2%** | **49.3%** | 48.1% | 50.8% |
+### 5.1 Calibration targets and results
 
-The city row's census shares are 100 − the INEI intensities (51.9% for work, 49.2% for
-study). The 49.3% combined share is over the 19 districts of the layer.
+| Quantity | Target | Source | v1 result | Role |
+|---|---|---|---|---|
+| Total PT trips, AM peak hour | 98,010 | PMUS printed p.51 | 98,010 | imposed (scaling) |
+| Productions by district | census 2017 workers + students by home district | INEI-CEPAL 2024, annex A73, A45-A47 | reproduced to < 1e-9 | imposed (Furness) |
+| Attractions by district | census 2017 workers + students by district of work or study | same | reproduced to < 1e-9 | imposed (Furness) |
+| Mean PT trip time, on board and stops | 34 min | PMUS Table 29, M-10 | 34.0 min (β = 0.059758) | **calibrated** |
+| Mean PT trip distance | 3.4 km | PMUS Table 29, M-8 | 4.62 km | reported; not reachable together with the time target (section 4) |
+| Share of trips staying in their district | ≤ 49.3% (census, all modes, an upper bound for PT) | INEI-CEPAL 2024 | 38.2% | validation |
+| Furness convergence | relative error < 1e-9 | | 62 iterations, 9.0e-10 | numerical |
 
-**Staying within the district: model vs census.**
-- The model keeps fewer trips in their own district than the census in **18 of 19 districts**. Across districts, Pearson r = 0.71, Spearman ρ = 0.73, and the mean absolute difference is 17 points.
-- Being lower is expected. The census figure is all modes and includes walking: 17% of all trips are on foot (PMUS), and they are short and mostly within the district. It also counts people who work at home in their own district and make no trip at all. A public-transport matrix should therefore stay below it. The census stay share is an **upper bound**, not a target.
-- The exception is Uchumayo (80% vs 54%). The district is far from the rest of the network and holds a large work attraction (industrial land; the census attributes its inflow to the Cerro Verde mine), so the gravity model keeps its residents at home.
-- The ranking agrees reasonably well: Arequipa and Cerro Colorado retain most, Miraflores, Sabandía and Yanahuara least.
+Other figures of the central matrix:
+- median trip time 28.3 min, median distance 3.82 km;
+- 10.2% of trips are intrazonal;
+- the distributions are in section 4.
 
-**Generation and attraction against the PMUS maps** (independent: the PMUS no longer enters the model):
-- **Attractions agree well:** Pearson 0.96, Spearman 0.91. The model puts fewer trips into JLByR (10,493 vs 17,813) and more into Yanahuara (5,478 vs 2,072); the census says 21,350 people work and 24,481 study in Yanahuara.
-- **Productions agree less:** Pearson 0.71, Spearman 0.86. The difference is concentrated where 2.3 predicts:
-  - Arequipa: 5,697 home-based against 20,620 PMUS origins;
-  - JLByR: 7,838 vs 10,982;
-  - districts the PMUS nearly empties: Sachaca 2,325 vs 384, Uchumayo 1,300 vs 44, Mollebaya 450 vs 9.
+### 5.2 Generation and attraction against the PMUS maps
 
-**PMUS desire lines.** The PMUS has more than 2,500 trips/h per direction between the
-district of Arequipa and each of these four districts (printed p.55):
+The PMUS does not enter the model, so this is an independent check:
 
-| District | To the centre | From the centre |
+| | Pearson r | Spearman ρ |
 |---|---:|---:|
-| Cerro Colorado | 2,243 | 140 |
-| Alto Selva Alegre | 3,108 | 146 |
-| Paucarpata | 3,257 | 253 |
-| JLByR | 2,266 | 600 |
+| Attractions by district vs PMUS PT trips attracted | **0.962** | **0.911** |
+| Productions by district vs PMUS PT trips generated | 0.707 | 0.864 |
+| Productions, sensitivity variant with the centre's non-home origins (5.5) | 0.956 | 0.938 |
 
-- **Inbound:** two of the four flows exceed 2,500, and the other two are 10% below.
-- **Outbound:** 140-600 trips/h, against the PMUS's > 2,500. A home-based matrix cannot produce these, because only 5,697 trips start in the district of Arequipa. This is the same gap as in 2.3. If the PMUS outbound flows are real trips (not transfer legs or adjustment artefacts), the matrix lacks about 15,000 AM-peak origins in the centre. That is open question 1 in section 7.
+| District | Productions | PMUS generated | Attractions | PMUS attracted |
+|---|---:|---:|---:|---:|
+| Arequipa | 5,697 | 20,620 | 24,961 | 28,765 |
+| Alto Selva Alegre | 8,241 | 10,090 | 4,143 | 3,623 |
+| Cayma | 8,937 | 5,554 | 6,507 | 4,660 |
+| Cerro Colorado | 18,530 | 13,968 | 14,668 | 14,282 |
+| Characato | 1,253 | 712 | 635 | 344 |
+| Chiguata | 265 | | 206 | |
+| Jacobo Hunter | 4,564 | 4,068 | 2,563 | 3,565 |
+| Mariano Melgar | 5,804 | 6,792 | 3,875 | 3,900 |
+| Miraflores | 5,895 | 5,759 | 4,117 | 5,847 |
+| Mollebaya | 450 | 9 | 212 | 0 |
+| Paucarpata | 12,439 | 10,418 | 8,334 | 7,568 |
+| Sabandía | 350 | 221 | 236 | 187 |
+| Sachaca | 2,325 | 384 | 2,071 | 385 |
+| Socabaya | 7,179 | 4,335 | 4,348 | 3,314 |
+| Tiabaya | 1,444 | 777 | 1,420 | 517 |
+| Uchumayo | 1,300 | 44 | 1,699 | 66 |
+| Yanahuara | 2,410 | 1,917 | 5,478 | 2,072 |
+| Yura | 3,091 | 1,358 | 2,045 | 1,101 |
+| José Luis Bustamante y Rivero | 7,838 | 10,982 | 10,493 | 17,813 |
 
-### 5.2 The same checks under each β
+**Attractions** agree well. The largest differences are JLByR (the model has 41% fewer)
+and Yanahuara (2.6 times more). For Yanahuara, the census counts 21,350 people working and
+24,481 studying there.
+
+**Productions** differ mainly in the centre (5.5). Peripheral districts that the PMUS
+almost empties (Sachaca, Uchumayo, Mollebaya) keep their census residents.
+
+### 5.3 Desire lines into the centre
+
+The PMUS reports more than 2,500 PT trips/h **per direction** between the district of
+Arequipa and each of these four districts (printed p.55). Trips/h in v1:
+
+| District | Central: to centre | Central: from centre | Ensemble range: to centre | Sensitivity variant: to centre | Sensitivity variant: from centre |
+|---|---:|---:|---:|---:|---:|
+| Cerro Colorado | 2,243 | 140 | 1,583-2,457 | 1,901 | 455 |
+| Alto Selva Alegre | 3,108 | 146 | 3,030-3,239 | 2,635 | 568 |
+| Paucarpata | 3,257 | 253 | 3,036-3,351 | 2,761 | 949 |
+| José Luis Bustamante y Rivero | 2,266 | 600 | 2,136-2,299 | 1,921 | 1,721 |
+
+- **Inbound:** the central matrix reaches 2,500 for Alto Selva Alegre and Paucarpata, and is about 10% short for Cerro Colorado and JLByR.
+- **Outbound:** all four flows are far below the PMUS. The cause is the centre-origins gap of 5.5.
+- **Across the ensemble:** the Cerro Colorado → centre flow is the most sensitive to β. It falls to about 1,600 at β × 1.69.
+
+### 5.4 Share of trips staying in their district: model vs census
+
+The census share is all modes, purpose-weighted over workers and students, and includes
+people who work at home. A public-transport matrix should therefore stay **below** it.
+
+| District | Model (v1 central) | Census, work + study | Census, work | Census, study |
+|---|---:|---:|---:|---:|
+| Arequipa | 61.0% | 70.1% | 69.9% | 70.5% |
+| Alto Selva Alegre | 28.5% | 40.8% | 37.9% | 44.6% |
+| Cayma | 31.4% | 47.4% | 44.8% | 51.1% |
+| Cerro Colorado | 56.2% | 58.4% | 58.4% | 58.4% |
+| Characato | 20.6% | 38.5% | 42.5% | 32.8% |
+| Chiguata | 11.2% | 54.9% | 62.5% | 41.8% |
+| Jacobo Hunter | 31.4% | 47.6% | 42.8% | 54.0% |
+| Mariano Melgar | 23.7% | 45.7% | 43.0% | 49.8% |
+| Miraflores | 17.5% | 41.9% | 42.9% | 40.3% |
+| Mollebaya | 14.9% | 39.2% | 44.6% | 30.3% |
+| Paucarpata | 38.5% | 48.2% | 47.3% | 49.5% |
+| Sabandía | 7.9% | 36.4% | 38.8% | 33.0% |
+| Sachaca | 26.1% | 42.1% | 41.5% | 43.0% |
+| Socabaya | 31.4% | 44.3% | 43.1% | 46.0% |
+| Tiabaya | 43.1% | 56.3% | 55.5% | 57.3% |
+| Uchumayo | **80.0%** | 54.1% | 55.3% | 52.6% |
+| Yanahuara | 19.7% | 39.2% | 38.2% | 40.6% |
+| Yura | 43.4% | 52.3% | 46.5% | 61.0% |
+| José Luis Bustamante y Rivero | 39.0% | 43.9% | 43.0% | 45.1% |
+| **City** | **38.2%** | **49.3%** | 48.1% | 50.8% |
+
+- The model is below the census bound in **18 of 19 districts**.
+- Across districts: Pearson r = 0.71, Spearman ρ = 0.73, mean difference 17 points.
+- The exception is Uchumayo. It is remote from the rest of the network and holds a large work attraction: industrial land, and the census attributes its worker inflow to the Cerro Verde mine (INEI-CEPAL 2024, p.199).
+- The single-zone districts (Chiguata, Mollebaya, Sabandía) and Characato (2 zones) have the lowest model shares. Their residents' trips leave a single coarse zone, which is to be expected at this zoning.
+
+### 5.5 Known gap: origins in the centre
+
+- **The gap.** The PMUS has 20,585 PT trips/h *originating* in the district of Arequipa in the AM peak (20,620 scaled), the census-based matrix 5,697. This gap of **14,923 trips/h** is the main known weakness of v1.
+- **Why the census can't fill it.** It is not a reading error (2.3). Census workers and students *living* in the district cannot produce it: there are only 46,315 of them, so the PMUS figure would mean 44% of them leave by PT within one hour.
+- **What could explain it.** Non-home-based trips, trip legs counted at transfers, or trip ends moved when the PMUS matrices were adjusted to counts. Only the PMUS model can tell these apart (section 7).
+- **The consequence.** The flows *out of* the centre in the morning (5.3) are far below the PMUS.
+
+**Sensitivity variant** (`od_v1_sensitivity_nhb_centre.json`, labelled as such in the file). It adds the 14,923 trips as non-home-based origins:
+- the origins are shared among the district's zones by attraction;
+- destinations are by attraction with the same β (origin-constrained);
+- the home-based part is scaled down to 83,087, so the total stays 98,010.
+
+Its results:
+- productions vs PMUS rise to r = 0.956 (from 0.707), and attractions stay at r = 0.955;
+- the outbound desire lines rise to 455-1,721 trips/h;
+- the inbound ones fall by 15%, to 1,901-2,761, because the home-based part shrinks;
+- mean trip time 31.5 min, and 41.7% of trips stay within their district (central: 38.2%).
+
+The added trips stay in the centre district at 61.0%, practically the same rate as the
+centre's home-based trips (0.60982 vs 0.60977). So the per-district stay shares of 5.4 do
+not change.
+
+Neither version matches all the PMUS desire lines. The central matrix fits the inbound
+morning commute; the variant fits the PMUS trip ends.
+
+### 5.6 Robustness across the ensemble
+
+44 members: β × {0.85, 1, 1.35, 1.69} × 11 work-proxy weight sets. Draw 00 is the central
+weights; draws 01-10 are Dirichlet draws around them, concentration 50, seed 1. The weights
+range from 0.13 to 0.30 (offices), 0.17 to 0.36 (shops) and 0.10 to 0.20 (markets), and the
+rest scale similarly.
+
+| β multiplier | β (1/min) | Mean time (min) | Mean distance (km) | Within district | Stay vs census, Spearman | Attractions vs PMUS, Pearson |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.85 | 0.0508 | 36.7-37.2 | 4.99-5.06 | 34.5-34.8% | 0.71-0.73 | 0.961-0.964 |
+| 1 (central) | 0.0598 | 33.7-34.2 | 4.58-4.65 | 38.1-38.4% | 0.71-0.74 | 0.961-0.964 |
+| 1.35 | 0.0807 | 29.1-29.6 | 3.96-4.03 | 44.7-45.0% | 0.73-0.74 | 0.961-0.964 |
+| 1.69 | 0.1010 | 26.4-27.0 | 3.60-3.67 | 49.1-49.5% | 0.75-0.77 | 0.961-0.964 |
+
+- **β dominates the spread.** The weight draws move the mean time by about 0.5 min within a β level.
+- **The attraction fit does not depend on β.** It is fixed by the census district totals.
+- **β × 1.69 reaches the census all-mode bound** (49.3%), so the ensemble brackets the plausible range of β from both sides.
+
+### 5.7 Under the other β rules
 
 | Rule | Stay vs census, Pearson / Spearman | Mean abs. difference | Districts where model > census | Desire lines to centre (CC, ASA, Pauc., JLByR) | From centre |
 |---|---|---:|---:|---|---|
-| time | 0.71 / 0.73 | 17.2 pts | 1 (Uchumayo) | 2,243 / 3,108 / 3,257 / 2,266 | 140 / 146 / 253 / 600 |
+| time (v1) | 0.71 / 0.73 | 17.2 pts | 1 (Uchumayo) | 2,243 / 3,108 / 3,257 / 2,266 | 140 / 146 / 253 / 600 |
 | distance | 0.79 / 0.79 | 10.9 pts | 8 | 1,405 / 3,279 / 3,041 / 2,117 | 13 / 34 / 65 / 307 |
 | census_stay | 0.77 / 0.76 | 11.0 pts | 8 | 1,606 / 3,232 / 3,060 / 2,185 | 30 / 56 / 103 / 399 |
-| median | 0.68 / 0.47 | 39.1 pts | 0 | 4,084 / 2,322 / 3,333 / 2,094 | 669 / 249 / 483 / 643 |
+| median (old placeholder) | 0.68 / 0.47 | 39.1 pts | 0 | 4,084 / 2,322 / 3,333 / 2,094 | 669 / 249 / 483 / 643 |
 
-The higher βs follow the census stay pattern more closely. But in 8 districts they keep
-more PT trips in the district than *all modes* do: Arequipa, Cerro Colorado, Paucarpata,
-Sachaca, Tiabaya, Uchumayo, Yura and JLByR. They also halve the Cerro Colorado → centre
-flow, which the PMUS ranks among the four largest.
+The distance and census-stay βs follow the census stay pattern more closely, but they
+exceed the all-mode share in 8 districts. That is why v1 uses the time β (section 6).
 
-## 6. Recommendation
+## 6. The v1 matrices (2017 base)
 
-**One setting** (the committed `od/od.env`):
-- census 2017 productions and attractions (`PURPOSE_WEIGHTS` all 1);
-- scaled to `TOTAL_TRIPS=98010`;
-- **β calibrated to the PMUS mean time of 34 min (`BETA=time`, β = 0.0598/min)**;
-- intrazonal trips kept (`INTRAZONAL_FACTOR=0.5`);
-- `ACCESS_TIME=none`.
+**Decisions:**
+- **Central matrix:** census productions and attractions, β calibrated to the PMUS 34-min mean trip time (0.059758), intrazonal trips kept in the balancing, base year 2017.
+- Why the time β:
+  1. The graph's times are calibrated to the same PMUS speed.
+  2. The distance β pushes PT trips above the census all-mode within-district share in 8 districts.
+  3. The time β keeps the PMUS's large inbound desire lines.
+- Every v1 file carries `"status": "v1 (2017 base)"` and `"provisional": false`.
 
-Why time and not distance:
-1. **Time is the internally consistent statistic.** The graph's times are calibrated to the same PMUS (7.3 km/h commercial speed), and the PMUS's own time and distance figures disagree (6.0 km/h implied).
-2. **The distance β violates a hard bound.** At β = 0.123, 52.6% of trips stay in their district, above the census all-mode 49.3%, and 8 districts exceed their all-mode share. The time β respects the bound in 18 of 19 districts.
-3. **It keeps the desire lines** that the higher βs lose (Cerro Colorado → centre).
+| File | What | In git |
+|---|---|---|
+| `od_v1_central.json`, `od_v1_central_demand.txt` | The central matrix and its n × n text matrix for the optimizer | **yes** |
+| `od_v1_beta<m>_draw<NN>.json` / `_demand.txt` | 44 ensemble members: β multiplier m ∈ {0.85, 1, 1.35, 1.69}, weight draw NN = 00-10 (00 = central weights; `beta1_draw00` equals the central matrix) | no (11 MB), rebuilt from the seed |
+| `od_v1_sensitivity_nhb_centre.json` / `_demand.txt` | **Sensitivity variant**: + 14,923 non-home-based origins in the centre (5.5). Its `variant` field says so | no, rebuilt |
+| `od_v1_ensemble.json` | Manifest: seed, multipliers, each member's β, weights, summary and the SHA-1 of its text matrix, plus the central matrix and the variant | **yes** |
 
-**Ensemble around it**, for the thesis results. The matrix is an estimate, so results should not depend on one guess (Zhao & Kockelman, 2002):
-- `ENSEMBLE_BETA_FACTORS=0.85 1 1.35 1.69`:
-  - 0.85: the coarse paths overstate times by about 12%, so true times would give a lower β;
-  - 1.69: the census_stay β, the upper bound;
-  - 1.35: midway;
-  - 1: the central β, paired with the weight draws.
-- With `ENSEMBLE_WEIGHT_DRAWS=10` Dirichlet draws of the work-proxy weights: 4 × 11 = 44 members.
-- Run the optimizer on each member, report the range of its results (hypervolume, route overlap with the central solution), and keep only claims that hold across the ensemble.
+**Rebuilding.** `python od/build_od.py` rebuilds everything from the committed inputs in
+about 6 s. It prints how many members match the manifest hashes. A rebuild on 2026-12-15
+gave 44 of 44 identical, with the central matrix and variant byte-identical. Each member
+file records its β multiplier, β, draw, seed and weights.
 
-The ensemble is off in `od.env` because each run would then write 88 more files. Turn it on
-for the runs that feed the optimizer.
+### 6.1 Adding the school enrolment file (one command)
 
-The matrix stays **provisional** until three things are done: census 2025 and school
-enrolment are added; a decision is made on the missing centre origins (section 7, question
-1); and the REDATAM district-to-district table (if obtainable) confirms the β range.
+1. Get `00_Padron.zip` from the Censo Educativo 2025 folder of ESCALE: <https://escale.minedu.gob.pe/documents/inicio/Bases%20de%20datos/A.%20Censo%20Educativo/2025/00_Padron.zip> (11 MB). Use this one, not the weekly `Padron_web_*.zip` of the "Padrón de IIEE" page, which has no enrolment field; the loader refuses it.
+2. Unzip `Padron.dbf` (144 MB) into `data/escale/`, which is git-ignored.
+3. Run `python od/build_od.py`.
 
-### 6.1 What changes when census 2025 and school enrolment are added
+The script finds the file and switches the study groups from OSM school counts to
+enrolment, with the same seeds. It rebuilds the central matrix, the ensemble and the
+variant, and prints how much the central matrix changed against the file it replaces. A
+single file can also be given without moving it: `python od/build_od.py od/od.env
+SCHOOLS=path/to/Padron.dbf`.
 
-**Census 2025 populations** (`DISTRICT_POPULATION`, CSV `ubigeo,population`):
-- Each district's residents, and so its productions for every group, are multiplied by Pop2025/Pop2017. Fast-growing peripheral districts gain share; the press reports Cerro Colorado at about 262,000 in 2025 against 196,909 in its 2017 blocks.
-- The spread *inside* a district does not change: all its blocks are scaled alike. People in settlements built after 2017 have no blocks and are under-represented until 2025 block data exist.
-- Attractions keep their 2017 census district totals, because there are no 2025 jobs or school places by district. Growth in the periphery is therefore not matched by local destinations, and trips lengthen. With enrolment data from both years, the study totals could be grown per district by ESCALE enrolment 2025 / 2017.
-- `TOTAL_TRIPS`: keep 98,010 for the 2017 base year. For a 2025 scenario, use the PMUS projection: 98,010 × 179,000 / 163,540 ≈ 107,300 trips/h for 2024 (printed p.10), assuming a constant PT share.
-- **β: freeze it** at the 2017 value (`BETA=0.0598`) instead of recalibrating to 34 min. β is the behavioural parameter estimated on the base year; recalibrating would force the 2025 mean trip time to stay at the 2017 value.
-- Validation stays on the 2017 base: every source in section 5 is 2017.
+**Measured effect.** This was run on 2026-12-15 with the Censo Educativo 2025 padrón,
+downloaded from the URL above. The resulting matrix was kept out of v1, which is decided
+without enrolment.
+- Padrón coverage: 2,985 active school services within 1 km of the metro blocks were used. The province has 3,264 active services and 316,886 students in the padrón.
 
-**School enrolment** (`SCHOOLS`, the ESCALE padrón):
-- The study groups switch from OSM school counts (every school = 1) to students per school: inicial + primaria for 3-12 and secundaria for 13-18. For 19+, higher non-university institutes join the OSM universities at weight 0.3.
-- This changes the within-district spread of the **42% of attractions** that are students (334,351 of 801,296 census commuters), but not the district totals.
-- Fewer districts fall back to population for study 19+, now 9.
-- The time β will move a little, because destinations inside districts shift. Recalibration is automatic.
-- The validation by district barely changes (district totals are fixed). The desire lines and the stay shares inside large districts can.
+| | v1 (OSM school counts) | With enrolment |
+|---|---:|---:|
+| β (calibrated to 34 min) | 0.059758 | 0.059429 (−0.6%) |
+| Trips that change cell | | **4.8%** |
+| Cell correlation | | 0.9945 |
+| Largest change in one cell | | 52 trips/h |
+| Zone attractions (zones with ≥ 10 trips): median / 90th percentile change | | 10.7% / 38.2% |
+| Largest change in one zone's attraction | | 685 trips/h |
+| Zone productions | | unchanged |
+| Mean time / mean distance / within district | 34.0 min / 4.62 km / 38.2% | 34.0 min / 4.62 km / 38.2% |
+| Desire lines to the centre (CC, ASA, Pauc., JLByR) | 2,243 / 3,108 / 3,257 / 2,266 | 2,264 / 3,119 / 3,249 / 2,260 |
+| Districts where study 19+ falls back to population | 9 | 5 (and study 13-18 in Chiguata) |
+
+Enrolment redistributes study attractions **inside** districts: a tenth of the typical
+zone's attraction, more where large schools sit. District totals, the validation of
+section 5 and the trip-length statistics barely change.
+
+Two small effects:
+- Zone 48 (main district Characato) holds a cross-district exception piece of Sabandía. Grouping attractions by the zones' main district therefore moves 17 trips between the two. Totals by block district are fixed.
+- The padrón is from 2025, so it describes where schools are now, applied to the 2017 commuter totals.
+
+### 6.2 2025 scenario (ready, not built)
+
+`od/v1_2025.env` is ready. It is the central setting with three changes:
+- `DISTRICT_POPULATION=targets/census_2025_district_population.csv`: each district's residents (blocks and census commuters by home) are scaled by 2025 / 2017. Destinations keep their 2017 census totals.
+- `BETA=file:../od_v1_central.json`: **β frozen** at the 2017 value read from the central matrix, so a rebuild of the base with enrolment carries over.
+- `TOTAL_TRIPS=107300`: 98,010 × 179,000 / 163,540, the PMUS projection for 2024 (printed p.10).
+
+It writes `od_v1_2025_central.json`, labelled "v1 2025 scenario (2017 base, census 2025
+residents)", with no ensemble.
+
+To build it, copy `od/targets/census_2025_district_population.template.csv` to
+`census_2025_district_population.csv`, fill in the 19 populations, and run `python
+od/build_od.py od/v1_2025.env`. Until the file exists, the script stops with a message
+saying so.
+
+The scenario was tested end to end with made-up populations (output not kept):
+- β frozen at 0.059758;
+- total 107,300;
+- residents scaled as expected.
+
+Validation stays on the 2017 base, because every comparison source is 2017.
 
 ## 7. Open questions and data to get manually
 
 **Open questions:**
-1. **Missing origins in the centre.** The PMUS has about 20,600 PT origins/h in the district of Arequipa, and the census-based model about 5,700. Are the extra ~15,000 real trips (non-home-based, or people starting from work or school) or artefacts (transfer legs, count adjustment)? Real trips should be added as a non-home-based component spread by activity; artefacts should be ignored. Only the PMUS model or its survey database can answer this (data item 2).
-2. **Purpose weights.** Do pupils aged 3-12 use public transport in the peak as often as workers? Their 70-82% retention in the large residential districts (annex A45) suggests most stay close to home, many on foot. A weight below 1 needs a source: the 2007 household survey (item 7) or the PMUS survey.
-3. **Home workers.** The census "works in the same district" includes people working at home, who make no trip. A REDATAM cross-tab of place of work = "en esta vivienda" (if the variable exists) would sharpen the upper bound in 5.1.
-4. **Time vs distance target.** The PMUS time and distance means disagree (4). Ask how M-8 is measured, if the PMUS team or the ITS can be reached.
-5. **Medoid routing** overstates multi-link times and distances (median +12%). Should costs be computed on the fine graph between all blocks or fine zones, aggregated to coarse zones?
-6. **Cross-boundary commuters.** About 25,500 people commute in from outside the city daily, and 41,000 out (2.2). They are not modelled.
-7. **Uchumayo, Sachaca, Mollebaya** are almost absent from the PMUS maps but present in the census. Check against the PMUS zoning when available.
-8. **Peak hour or peak period** for the optimizer (needs a factor: item 7).
+1. **Centre origins (5.5).** The ~15,000 extra PMUS origins/h in the district of Arequipa: real non-home-based trips, or transfer legs or adjustment artefacts? This decides between the central matrix and the sensitivity variant. Only the PMUS model or its survey database can answer it (data item 2).
+2. **Purpose weights.** Pupils aged 3-12 probably use PT in the peak less than workers do (70-82% stay in the large residential districts, annex A45). v1 counts every commuter the same. A weight needs a source (item 6).
+3. **Home workers** in the census "same district" share. A REDATAM cross-tab of place of work = home, if the variable exists, would tighten the bound of 5.4.
+4. **Time vs distance target.** The PMUS M-8 and M-10 disagree (section 4). How was M-8 measured?
+5. **Medoid routing** overstates multi-link times and distances (median +12%). β × 0.85 in the ensemble covers it. Costs on the fine graph would remove it.
+6. **Cross-boundary commuters** (about 25,500 in, 41,000 out daily) are not modelled.
+7. **Uchumayo, Sachaca, Mollebaya:** nearly absent from the PMUS maps, present in the census.
+8. **Peak hour or peak period** for the optimizer (needs a factor: item 6).
 
 **Data to get (in order of value):**
-1. **District-to-district commuting from census 2017 (REDATAM).** In <https://censos2017.inei.gob.pe/redatam/>, look for the person variables for the district of work and the district of study. Cross them with the district of residence (province of Arequipa) and export. This gives the observed district O-D for the same people the model distributes. It would let β be calibrated directly (on the work and study matrix, and on its intra-district share by district) instead of bounded. If the web tool does not expose the variables, ask INEI.
-2. **The PMUS model matrices and ITS** (2017 base, 2021 survey), from IMPLA or MPA/SITransporte. They answer questions 1, 4 and 7.
-3. **Census 2025 district populations** (INEI; the gob.pe page blocked the fetch): CSV `ubigeo,population`, set `DISTRICT_POPULATION`.
-4. **ESCALE padrón 2025** (`Padron.dbf` or a CSV with `NIV_MOD`, `TALUM`, `NLAT_IE`, `NLONG_IE`, `ESTADO`): set `SCHOOLS`. The loader reads both formats (tested with a synthetic file).
-5. **CENEC 2022 employment by district or zone** (INEI request): replaces the OSM work mix.
-6. **PDM / PAT 2025-2045 (IMPLA)**, if now published: look for "matriz origen-destino", "encuesta domiciliaria", "zonas de transporte", "generación y atracción de viajes".
-7. The 2007 ALG household survey and the SNIP 77545 study (MPA): trip rates by purpose and age, and daily-to-peak factors.
-8. Optional: SUNEDU enrolment by campus (universities, the 19+ attraction), RENIPRESS with coordinates, the UNSA southern-cone thesis, the Lima JICA 2012 models.
+1. **District-to-district commuting from census 2017 (REDATAM),** <https://censos2017.inei.gob.pe/redatam/>: the person variables for district of work and of study, crossed with district of residence. This is the observed O-D of the same people v1 distributes, and it would let β be calibrated directly. If the web tool does not expose the variables, ask INEI.
+2. **The PMUS model matrices and technical support reports** (IMPLA, MPA/SITransporte). They answer questions 1, 4 and 7.
+3. **Census 2025 district populations** (INEI; the gob.pe page blocked automated fetching): fill the template, then build the 2025 scenario (6.2).
+4. **CENEC 2022 employment by district or zone** (INEI request): replaces the OSM work mix, the least observed input. Its weights are what the ensemble draws vary.
+5. **PDM / PAT 2025-2045 (IMPLA)**, if published: "matriz origen-destino", "encuesta domiciliaria", "zonas de transporte".
+6. The 2007 ALG household survey and the SNIP 77545 study (MPA): rates by purpose and age, and the peak factor.
+7. Optional: SUNEDU enrolment by campus (universities, the main 19+ attraction, not in the padrón), RENIPRESS with coordinates.
+
+The ESCALE padrón with enrolment is no longer on this list. It is public (6.1), and adding
+it is one command.
 
 ## 8. Code
 
 ```
-python od/build_od.py [settings.env]       # default od/od.env
+python od/build_od.py [settings.env] [KEY=VALUE ...]       # default od/od.env
+python od/build_od.py od/v1_2025.env                        # 2025 scenario, once its file exists
 ```
+
+`KEY=VALUE` arguments override the settings file for one run, e.g. `SCHOOLS=...`,
+`OUTPUT_DIR=...` or `ENSEMBLE_BETA_FACTORS=` (empty: no ensemble).
 
 | File | Contents |
 |---|---|
-| `od/build_od.py` | Reads the census commuting and the coarse layer; shares productions and attractions inside districts; computes times and distances; calibrates β under every rule; balances; validates by district; writes the outputs and the ensemble |
+| `od/build_od.py` | The pipeline, in order: read the census commuting and the coarse layer; share productions and attractions inside districts; compute times and distances; calibrate β under every rule; balance; validate by district; write the central matrix, the sensitivity variant, the ensemble and the manifest; report the change against the matrix being replaced |
 | `od/gravity.py` | Furness balancing, generic β calibration (bisection to a target statistic), weighted median, histograms |
-| `od/pois.py` | OSM POI download and categories (`CATEGORY_RULES`), the ESCALE padrón loader (`ENROLMENT_GROUPS`), aggregation of points to (coarse zone, district) by nearest census block |
-| `od/od.env` | Settings, each documented. Unknown keys and bad values stop the run |
-| `od/targets/` | INEI census commuting (inputs) and the PMUS district maps (validation), with a README of sources |
-| `data/osm_pois.json` | POI cache (downloaded 2026-12-14, 430 KB), committed for reproducibility |
+| `od/pois.py` | OSM POI download and categories; the ESCALE padrón loader (`find_school_file`, `school_points`, `ENROLMENT_GROUPS`); aggregation of points to (coarse zone, district) by nearest census block |
+| `od/od.env` | v1 settings, each documented |
+| `od/v1_2025.env` | The 2025 scenario (6.2) |
+| `od/targets/` | INEI census commuting (input), PMUS district maps (validation), census 2025 template, README of sources |
+| `data/osm_pois.json` | POI cache (downloaded 2026-12-14), committed for reproducibility |
+| `data/escale/` | Drop folder for the ESCALE padrón (git-ignored) |
 
-**Outputs** (in `OUTPUT_DIR`, the repo root by default):
-- `od_<OD_NAME>.json`:
-  - `status`, `provisional`, `units`;
-  - `zones` (ids in matrix order, matching `zones_coarse.json`) and `zone_district`;
-  - `settings` (with the proxies actually used and β with its rule), `productions`, `attractions`;
-  - `checks`: the main matrix's mean and median time and distance, intrazonal and within-district shares, both histograms, and the Furness convergence;
-  - `beta_comparison`: the same for every β rule;
-  - `validation`: per-district table, correlations, desire lines;
-  - `inputs_report`: POI and school counts, population fallbacks, districts left out;
-  - `matrix`.
-- `od_<OD_NAME>_demand.txt`: the n × n matrix for the optimizer's `read_matrix`.
-- `od_<OD_NAME>_mNN.json` / `_demand.txt`: the ensemble members.
-- Outputs named `od_provisional*` are git-ignored.
+**Each `od_*.json`** has:
+- `status`, `provisional`, `variant` (central, ensemble member, or sensitivity variant with its description), `units`;
+- `zones` (ids in matrix order, matching `zones_coarse.json`) and `zone_district`;
+- `settings`: the proxies used, the enrolment file, β with its rule and description;
+- `productions` and `attractions` (row and column sums);
+- `checks`: mean and median time and distance, intrazonal and within-district shares, histograms, Furness convergence;
+- `beta_comparison` (central only);
+- `validation` (per district, correlations, desire lines);
+- `inputs_report`;
+- `ensemble_member` or `sensitivity`, where it applies;
+- `matrix`.
 
-**Determinism.** Two runs wrote byte-identical files (SHA-1 checked). The only randomness
-is the seeded ensemble draws, and the OSM cache is dated.
+`od_*_demand.txt` is the same matrix as the optimizer's `read_matrix` loads it, verified as
+125 × 125.
 
-The run takes about 3 s; each ensemble member about 2 s.
+**Determinism.** Same inputs and seed give byte-identical files, checked by SHA-1 and by
+the manifest. The OSM cache is dated, and the padrón file used is named in the output.
 
 ## 9. References
 

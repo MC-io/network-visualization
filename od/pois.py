@@ -119,17 +119,38 @@ ENROLMENT_GROUPS = {
 ENROLMENT_CATEGORIES = list(ENROLMENT_GROUPS)
 
 
+SCHOOL_FIELDS = ["NIV_MOD", "TALUM", "NLAT_IE", "NLONG_IE", "ESTADO"]
+
+
+def find_school_file(path):
+    """The padron file: path itself, or the only .dbf/.csv in the folder path (None if there is none)."""
+    path = Path(path)
+    if path.is_file():
+        return str(path)
+    if not path.is_dir():
+        return None
+    files = sorted(f for f in path.iterdir() if f.suffix.lower() in (".dbf", ".csv"))
+    if len(files) > 1:
+        raise ValueError(f"{path} holds several padron files ({', '.join(f.name for f in files)}); keep one")
+    return str(files[0]) if files else None
+
+
 def school_points(path):
     """ESCALE padron rows as (lat, lng, enrolment group, students) points.
 
-    Reads the padron as CSV or as the DBF MINEDU distributes (through geopandas). Uses the
-    fields NIV_MOD, TALUM, NLAT_IE, NLONG_IE and, when present, ESTADO ("1" = active).
-    Rows without coordinates or students, or of another level, are skipped and counted.
+    Reads the padron of the Censo Educativo (Padron.dbf in 00_Padron.zip, which has TALUM;
+    the weekly Padron_web.dbf does not) or a CSV with the same fields: NIV_MOD, TALUM,
+    NLAT_IE, NLONG_IE and, when present, ESTADO ("1" = active). Rows without coordinates or
+    students, or of another level, are skipped and counted.
     """
     if str(path).lower().endswith(".dbf"):
-        import geopandas
+        import pyogrio
 
-        rows = geopandas.read_file(path, ignore_geometry=True).to_dict("records")
+        fields = list(pyogrio.read_info(path)["fields"])
+        if "TALUM" not in fields:
+            raise ValueError(f"{path} has no TALUM (enrolment) field: use the Censo Educativo padron (00_Padron.zip)")
+        frame = pyogrio.read_dataframe(path, columns=[f for f in SCHOOL_FIELDS if f in fields], read_geometry=False)
+        rows = frame.to_dict("records")
     else:
         import csv
 

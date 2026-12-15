@@ -7,3 +7,8 @@ data/dem/
 *.tmp
 # Provisional O-D matrices from od/build_od.py: not inputs for the optimizer until calibrated
 od_provisional*
+# v1 O-D ensemble members and sensitivity variant: rebuilt from the seed (od_v1_ensemble.json holds their hashes)
+od_v1_beta*
+od_v1_sensitivity*
+# ESCALE padron (school enrolment) dropped in for the O-D rebuild
+data/escale/

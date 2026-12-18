@@ -353,13 +353,15 @@ class StreetGraph:
                 seconds[d], meters[d] = times[row, ends], distances[row, ends]
         return seconds, meters
 
-    def tobler_to_nearest(self, sources, source_group, targets, target_group, off_street_kmh):
+    def tobler_to_nearest(self, sources, source_group, targets, target_group, off_street_kmh, from_sources=False):
         """Tobler walking time in seconds from each target point to the nearest source point of its group.
 
         Needs set_tobler. The straight legs between a point and its street are walked at
         off_street_kmh (no slope is known there). One search per group, from its sources,
-        on the reversed graph, so times run from target to source. Returns (seconds per
-        target, index into sources per target).
+        on the reversed graph, so times run from target to source. With from_sources the
+        search runs on the graph itself, so times run the other way: from the nearest
+        source to each target (uphill and downhill swap). Returns (seconds per target,
+        index into sources per target).
         """
         n, s = len(self), len(sources)
         located = self.locate(list(sources) + list(targets))
@@ -367,7 +369,7 @@ class StreetGraph:
         graph = self._point_graph(
             self.walk_forward, self.walk_backward, self.walk_time, located, located.distance_m / (off_street_kmh / 3.6)
         )
-        reverse = graph.T.tocsr()
+        reverse = graph if from_sources else graph.T.tocsr()
         source_group, target_group = np.asarray(source_group), np.asarray(target_group)
         seconds = np.full(k - s, np.inf)
         nearest = np.full(k - s, -1)

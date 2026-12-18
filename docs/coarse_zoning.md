@@ -236,13 +236,15 @@ With the tiny-piece exceptions merged:
 
 **Access time.** For each block, the fastest walk **to any stop of its own coarse zone**, block to stop (uphill and downhill as they are), on the pedestrian network. This uses one reversed multi-source Dijkstra per coarse zone (`tobler_to_nearest`).
 - **The flat time** is the block's walk to its nearest stop at 5 km/h. That stop is always in the block's coarse zone, so both times have the same set of stops to choose from.
-- **Per coarse zone,** the population-weighted means are `mean_walk_min` (flat) and `mean_walk_tobler_min`.
-- **Per block,** `fine_to_coarse.json` stores both times.
+- **The walk back** (the walk at the end of a trip) is the fastest walk **from any stop of the block's coarse zone to the block**, with uphill and downhill swapped. It uses the same search on the graph itself instead of the reversed one (`tobler_to_nearest(..., from_sources=True)`). It may end at a different stop than the walk to the stop. A block below its stop walks downhill to the stop and uphill back, so an optimizer should use the walk to the stop at a trip's origin and the walk back at its destination. The flat time is the same both ways.
+- **Per coarse zone,** the population-weighted means are `mean_walk_min` (flat), `mean_walk_tobler_min` (to the stop) and `mean_walk_tobler_from_stop_min` (back from the stop).
+- **Per block,** `fine_to_coarse.json` stores the flat and Tobler times in `blocks`, and in separate lists, in the same order, `block_population` and `block_tobler_from_stop_min`. They are separate so that the 7 `blocks` columns, which `od/build_od.py` unpacks, stay as they were.
 
 **Results at N = 125:**
 - **Mean access time:** 2.64 min flat, **2.80 min** with slope (+6%).
 - **Per block,** the median change is +0.1 min, the 90th percentile +1.25 min and the 99th +5.8 min. 34% of blocks are faster with slope (downhill to their stop, or Tobler's flat 5.04 km/h against 5).
 - **Per coarse zone,** median 2.4 → 2.5 min, 90th percentile 3.7 → 4.2 min.
+- **Walk back from the stop:** mean **2.83 min** (to the stop: 2.80). Per block, back minus to has a median of 0.0 min, a 10th percentile of −0.5, a 90th of +0.58, a 1st of −1.44 and a 99th of +1.89 min. The walk back is more than 1 min slower for 3.4% of people and more than 1 min faster for 2.4%. Per coarse zone, the difference runs from −1.93 min (zone 111, uphill to its stop) to +1.27 min (zone 110), median +0.02.
 
 **Flat vs Tobler access time per district** (population-weighted, minutes):
 
@@ -432,7 +434,7 @@ These fields sit next to the centre-to-centre ones. As a check, the same computa
 
 **`zones_coarse.json`**
 - Settings (fine-layer settings plus `n_coarse, coarse_pop_cap, coarse_min_pop, walk_speed_kmh, tobler, districts, method`).
-- `zones: [{id, lat, lng, medoid, district, districts, exceptions, fine_zones, population, block_rows, max_time_to_medoid_min, mean_walk_m, mean_walk_min, mean_walk_tobler_min}]`.
+- `zones: [{id, lat, lng, medoid, district, districts, exceptions, fine_zones, population, block_rows, max_time_to_medoid_min, mean_walk_m, mean_walk_min, mean_walk_tobler_min, mean_walk_tobler_from_stop_min}]`.
   - `medoid` is a fine zone id; `lat`, `lng` are its point.
   - `exceptions: [{coarse_zone, fine_zones, district, population}]` lists the tiny pieces it absorbed.
 
@@ -467,7 +469,8 @@ These fields sit next to the centre-to-centre ones. As a check, the same computa
 - Settings.
 - `fine_to_coarse`: the coarse zone of each fine zone, indexed by fine zone id.
 - `fine_district`: the district of each fine zone.
-- `blocks`: `[CSV row, district, TNDP fine zone, fine zone it counts in here, coarse zone, flat walk min, Tobler walk min]` for every block.
+- `blocks`: `[CSV row, district, TNDP fine zone, fine zone it counts in here, coarse zone, flat walk min, Tobler walk min]` for every block. The Tobler time is the walk to the stop.
+- `block_population` and `block_tobler_from_stop_min`: per block, in the order of `blocks`, the census population and the Tobler walk back from the stop.
 
 ## Map
 

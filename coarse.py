@@ -737,26 +737,33 @@ def tobler_access(result, blocks, stops, walk, flat_kmh, off_street_kmh):
 
     Needs walk.set_tobler. A block's flat time is its walk to its nearest stop (home_walk_m)
     at flat_kmh; that stop is always in the block's coarse zone. Its Tobler time is the
-    fastest walk to any stop of the same coarse zone, uphill and downhill as they are.
-    Sets block["flat_min"] and block["tobler_min"], and on each coarse zone
-    "mean_walk_tobler_min" (population-weighted).
+    fastest walk to any stop of the same coarse zone, uphill and downhill as they are
+    (the walk at the start of a trip). Its return time is the fastest walk from any stop
+    of the same coarse zone back to the block (the walk at the end of a trip, where uphill
+    and downhill swap). Sets block["flat_min"], block["tobler_min"] and
+    block["tobler_from_stop_min"], and on each coarse zone "mean_walk_tobler_min" and
+    "mean_walk_tobler_from_stop_min" (population-weighted).
     """
     labels = result["labels"]
-    seconds, _ = walk.tobler_to_nearest(
+    args = (
         [(stop["lat"], stop["lng"]) for stop in stops],
         [labels[stop["zone"]] for stop in stops],
         [(block["lat"], block["lng"]) for block in blocks],
         [labels[block["home_zone"]] for block in blocks],
         off_street_kmh,
     )
-    for block, time in zip(blocks, seconds):
+    seconds, _ = walk.tobler_to_nearest(*args)
+    seconds_back, _ = walk.tobler_to_nearest(*args, from_sources=True)
+    for block, time, back in zip(blocks, seconds, seconds_back):
         block["flat_min"] = block["home_walk_m"] / (flat_kmh * 1000 / 60)
         block["tobler_min"] = float(time) / 60
-    sums = collections.defaultdict(float)
-    for block in blocks:
-        sums[labels[block["home_zone"]]] += block["population"] * block["tobler_min"]
-    for zone in result["zones"]:
-        zone["mean_walk_tobler_min"] = sums[zone["id"]] / zone["population"] if zone["population"] else None
+        block["tobler_from_stop_min"] = float(back) / 60
+    for key, field in (("tobler_min", "mean_walk_tobler_min"), ("tobler_from_stop_min", "mean_walk_tobler_from_stop_min")):
+        sums = collections.defaultdict(float)
+        for block in blocks:
+            sums[labels[block["home_zone"]]] += block["population"] * block[key]
+        for zone in result["zones"]:
+            zone[field] = sums[zone["id"]] / zone["population"] if zone["population"] else None
     return seconds
 
 
@@ -790,6 +797,7 @@ def tobler_summary(result, blocks, walk):
     population = np.array([b["population"] for b in blocks])
     flat = np.array([b["flat_min"] for b in blocks])
     tobler = np.array([b["tobler_min"] for b in blocks])
+    back = np.array([b["tobler_from_stop_min"] for b in blocks])
     summary = {
         "toblerByDistrict": rows,
         "toblerTopZones": [
@@ -805,13 +813,19 @@ def tobler_summary(result, blocks, walk):
         ],
         "toblerMeanFlatMin": round(float((population * flat).sum() / population.sum()), 2),
         "toblerMeanMin": round(float((population * tobler).sum() / population.sum()), 2),
+        "toblerFromStopMeanMin": round(float((population * back).sum() / population.sum()), 2),
+        "toblerFromStopMinusToMin": {
+            p: round(float(_weighted_percentile(back - tobler, population, q)), 2) for p, q in (("p10", 10), ("median", 50), ("p90", 90))
+        },
         "walkSlopeMedian": round(float(np.median(np.abs(walk.edge_slope))), 3),
         "walkSlopeP90": round(float(np.percentile(np.abs(walk.edge_slope), 90)), 3),
     }
     s = summary
     print(f"\nAccess walk with slope (Tobler) - block to the nearest stop of its coarse zone, population-weighted:")
     print(f"  Walk-network segments |slope|: median {s['walkSlopeMedian']:.1%}, p90 {s['walkSlopeP90']:.1%}")
-    print(f"  Mean access time: flat {s['toblerMeanFlatMin']} min, Tobler {s['toblerMeanMin']} min")
+    print(f"  Mean access time: flat {s['toblerMeanFlatMin']} min, Tobler {s['toblerMeanMin']} min, Tobler back from the stop {s['toblerFromStopMeanMin']} min")
+    d = s["toblerFromStopMinusToMin"]
+    print(f"  Back from the stop minus to the stop, per block: p10 {d['p10']}, median {d['median']}, p90 {d['p90']} min")
     print(f"  {'district':8} {'people':>8}   flat median / p90   Tobler median / p90 (min)")
     for r in rows:
         print(f"  {r['district']:8} {r['population']:>8,}   {r['flatMedian']:>6} / {r['flatP90']:<6}     {r['toblerMedian']:>6} / {r['toblerP90']}")
@@ -908,6 +922,9 @@ def save(paths, result, fine_zones, blocks, settings):
                         "mean_walk_m": None if z["mean_walk_m"] is None else round(z["mean_walk_m"], 1),
                         "mean_walk_min": None if z["mean_walk_min"] is None else round(z["mean_walk_min"], 2),
                         "mean_walk_tobler_min": None if z.get("mean_walk_tobler_min") is None else round(z["mean_walk_tobler_min"], 2),
+                        "mean_walk_tobler_from_stop_min": None
+                        if z.get("mean_walk_tobler_from_stop_min") is None
+                        else round(z["mean_walk_tobler_from_stop_min"], 2),
                     }
                     for z in zones
                 ]
@@ -984,6 +1001,13 @@ def save(paths, result, fine_zones, blocks, settings):
                         round(b["tobler_min"], 2) if "tobler_min" in b else None,
                     ]
                     for b in blocks
+                ],
+                # Per block, in the order of "blocks": census population, and the Tobler walk back from
+                # the nearest stop of its coarse zone (the walk at the end of a trip; the last "blocks"
+                # column is the walk to the stop). Separate lists so the 7 "blocks" columns stay as they were.
+                "block_population": [int(b["population"]) for b in blocks],
+                "block_tobler_from_stop_min": [
+                    round(b["tobler_from_stop_min"], 2) if "tobler_from_stop_min" in b else None for b in blocks
                 ],
             },
             mapping_path,
